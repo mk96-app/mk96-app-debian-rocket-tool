@@ -141,8 +141,7 @@ descartó en favor del polling REST actual porque el `login` DDP (necesario
 para autenticar el socket) es justo el mecanismo que Rocket.Chat marca como
 deprecado y sin mantenimiento activo, con comportamiento dependiente de 2FA y
 sin manejo de errores fiable. El polling sobre REST usa endpoints estables y
-activamente mantenidos. Detalle completo del análisis y del diseño en
-`docs/superpowers/specs/2026-08-14-rest-polling-design.md`.
+activamente mantenidos.
 
 También relevante para las reglas de tipo `sala`: si una sala configurada no
 dispara sonido, lo primero a revisar es su preferencia de notificación en

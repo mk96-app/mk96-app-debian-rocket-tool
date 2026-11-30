@@ -178,8 +178,7 @@ Para sacar una versión nueva:
 La app consulta periódicamente la API REST de Rocket.Chat (una consulta por servidor conectado)
 y decide qué mensajes nuevos merecen sonar según tus reglas. Se eligió REST y no WebSocket
 porque el inicio de sesión de la API en tiempo real está marcado como obsoleto por Rocket.Chat.
-El diseño completo y las decisiones están en [`code/DESIGN.md`](code/DESIGN.md) y en
-[`docs/superpowers/`](docs/superpowers/).
+El diseño completo y las decisiones están en [`code/DESIGN.md`](code/DESIGN.md).
 
 ## Estructura del repositorio
 
@@ -188,9 +187,6 @@ El diseño completo y las decisiones están en [`code/DESIGN.md`](code/DESIGN.md
 ├── build.sh                           Compila el .deb y lo deja en versions/<versión>/
 ├── README.md
 ├── .gitignore
-├── docs/superpowers/
-│   ├── plans/                         Planes de implementación (sondeo REST, reuniones, calendario)
-│   └── specs/                         Especificaciones de diseño de esas funciones
 └── code/
     ├── DESIGN.md                      Diseño en detalle y decisiones técnicas
     ├── pyproject.toml

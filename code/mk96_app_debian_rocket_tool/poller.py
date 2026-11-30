@@ -1,6 +1,6 @@
 """Polling sobre la REST API de Rocket.Chat: sustituye a la antigua conexión
-WebSocket/DDP (rc_client.py, eliminado). Ver docs/superpowers/specs/2026-08-14-rest-polling-design.md
-para el porqué del cambio.
+WebSocket/DDP (rc_client.py, eliminado). Ver DESIGN.md, "Historial: por qué REST y no
+WebSocket", para el porqué del cambio.
 
 Las funciones de este módulo son puras (sin red/GLib) y testeables directamente; la
 clase Poller (más abajo) las orquesta con efectos -mismo patrón que rc_client.py

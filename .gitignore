@@ -1,2 +1,5 @@
 .superpowers/
 versions/
+
+# AI working documents (plans, design specs): never commit
+**/docs/superpowers/
