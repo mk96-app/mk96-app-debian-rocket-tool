@@ -323,3 +323,14 @@ def test_remove_and_set_permissions():
     remove_exposure(config, exposure["id"])
     assert find_exposure(config, exposure["id"]) is None
     assert config["api_local"]["salas"] == []
+
+
+@pytest.mark.parametrize("value", ["false", "no", "true", 1, "yes", None])
+def test_normalize_exposure_non_boolean_permissions_are_denied(value):
+    from mk96_app_debian_rocket_tool.config import normalize_exposure
+
+    exposure = normalize_exposure(
+        {"servidor_id": "s1", "room_id": "r1", "leer": value, "publicar": value}
+    )
+    assert exposure["leer"] is False
+    assert exposure["publicar"] is False

@@ -159,3 +159,9 @@ def test_post_rate_limiter_allows_120_then_waits():
 )
 def test_sanitize_client_name(raw, expected):
     assert sanitize_client_name(raw) == expected
+
+
+@pytest.mark.parametrize("value", ["false", "no", "true", 1, None])
+def test_effective_grant_non_boolean_exposure_values_deny(value):
+    exposure = {"id": "r1", "leer": value, "publicar": value}
+    assert effective_grant(Grant("r1", True, True), exposure) is None

@@ -69,15 +69,15 @@ def normalize_rule(raw_rule: dict) -> dict:
 
 
 def normalize_exposure(raw: dict) -> dict:
-    """Sala expuesta por la API local; por defecto sin permisos."""
+    """Sala expuesta por la API local; por defecto sin permisos (solo booleanos reales)."""
     return {
         "id": raw.get("id") or str(uuid.uuid4()),
         "servidor_id": raw["servidor_id"],
         "room_id": raw["room_id"],
         "room_type": raw.get("room_type") or API_DEFAULT_ROOM_TYPE,
         "nombre": raw.get("nombre", ""),
-        "leer": raw.get("leer", False),
-        "publicar": raw.get("publicar", False),
+        "leer": raw.get("leer") is True,
+        "publicar": raw.get("publicar") is True,
     }
 
 

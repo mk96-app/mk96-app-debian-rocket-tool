@@ -125,8 +125,8 @@ def effective_grant(grant: Grant | None, exposure: dict | None) -> Grant | None:
     """Intersect a session grant with the current config exposure."""
     if grant is None or exposure is None:
         return None
-    read = grant.read and bool(exposure.get("leer"))
-    post = grant.post and bool(exposure.get("publicar"))
+    read = grant.read and exposure.get("leer") is True
+    post = grant.post and exposure.get("publicar") is True
     if not (read or post):
         return None
     return Grant(grant.room_id, read, post)
