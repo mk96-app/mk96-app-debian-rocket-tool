@@ -1,0 +1,319 @@
+import http.client
+import json
+import os
+import socket
+import stat
+import sys
+import threading
+
+import pytest
+
+from mk96_app_debian_rocket_tool import local_api_server
+from mk96_app_debian_rocket_tool.local_api_routes import MAX_BODY_BYTES, ApiRequest, ApiResponse
+from mk96_app_debian_rocket_tool.local_api_server import (
+    LocalApiServer,
+    prepare_socket_path,
+    process_chain,
+    read_proc,
+    socket_path,
+)
+
+PROBLEM = "application/problem+json"
+TIMEOUT_S = 5
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=TIMEOUT_S)
+        self._unix_path = path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._unix_path)
+        self.sock = sock
+
+
+def request(path, method="GET", url="/v1", body=None, headers=None):
+    conn = UnixHTTPConnection(path)
+    try:
+        conn.request(method, url, body=body, headers=headers or {})
+        response = conn.getresponse()
+        return response.status, response.headers, response.read()  # case-insensitive
+    finally:
+        conn.close()
+
+
+def raw_exchange(path, data):
+    """Sends raw bytes and reads until the server closes the connection."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(TIMEOUT_S)
+        sock.connect(path)
+        sock.sendall(data)
+        chunks = []
+        while chunk := sock.recv(65536):
+            chunks.append(chunk)
+    head, _, body = b"".join(chunks).partition(b"\r\n\r\n")
+    return head.decode("latin-1"), body
+
+
+class RecordingHandler:
+    def __init__(self, response=None):
+        self.requests = []
+        self.response = response
+
+    def __call__(self, request: ApiRequest) -> ApiResponse:
+        self.requests.append(request)
+        if self.response is not None:
+            return self.response
+        return ApiResponse(
+            200, {"chain": request.process_chain}, {"content-type": "application/json"}
+        )
+
+
+@pytest.fixture
+def start_server(tmp_path):
+    servers = []
+
+    def start(handler, path=None):
+        server = LocalApiServer(str(path or tmp_path / "api.sock"), handler)
+        servers.append(server)
+        server.start()
+        return server
+
+    yield start
+    for server in servers:
+        server.stop()
+
+
+@pytest.mark.parametrize("runtime_dir", [None, ""])
+def test_socket_path_none_without_runtime_dir(runtime_dir):
+    assert socket_path(runtime_dir) is None
+
+
+def test_socket_path_under_runtime_dir():
+    assert socket_path("/run/user/1000") == "/run/user/1000/mk96-rocket-tool/api.sock"
+
+
+def test_prepare_creates_private_directory(tmp_path):
+    path = socket_path(str(tmp_path))
+
+    assert prepare_socket_path(path) == "OK"
+
+    assert stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode) == 0o700
+
+
+def test_prepare_tightens_existing_directory(tmp_path):
+    path = socket_path(str(tmp_path))
+    os.makedirs(os.path.dirname(path), mode=0o755)
+
+    assert prepare_socket_path(path) == "OK"
+
+    assert stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode) == 0o700
+
+
+def test_prepare_removes_stale_socket_file(tmp_path):
+    path = socket_path(str(tmp_path))
+    os.makedirs(os.path.dirname(path), mode=0o700)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+        stale.bind(path)  # closed without unlinking, like after a crash
+
+    assert prepare_socket_path(path) == "OK"
+
+    assert not os.path.lexists(path)
+
+
+def test_prepare_detects_live_server(tmp_path):
+    path = socket_path(str(tmp_path))
+    os.makedirs(os.path.dirname(path), mode=0o700)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as live:
+        live.bind(path)
+        live.listen()
+
+        assert prepare_socket_path(path) == "IN_USE"
+
+    assert os.path.lexists(path)
+
+
+def test_process_chain_walks_parents():
+    table = {300: ("/usr/bin/curl", 200), 200: ("/usr/bin/bash", 100), 100: ("/usr/bin/claude", 1)}
+
+    assert process_chain(300, table.get) == ["curl", "bash", "claude"]
+
+
+@pytest.mark.parametrize(
+    ("table", "max_depth", "expected"),
+    [
+        ({300: ("/usr/bin/curl", 200)}, 5, ["curl"]),  # parent unreadable
+        ({}, 5, []),
+        ({3: ("/a", 2), 2: ("/b", 4), 4: ("/c", 5), 5: ("/d", 6)}, 2, ["a", "b"]),
+    ],
+)
+def test_process_chain_stops_at_unreadable_or_depth(table, max_depth, expected):
+    start = next(iter(table), 300)
+
+    assert process_chain(start, table.get, max_depth=max_depth) == expected
+
+
+def test_process_chain_ignores_pid_1():
+    assert process_chain(1, {1: ("/sbin/init", 0)}.get) == []
+
+
+def test_read_proc_current_process():
+    assert read_proc(os.getpid()) == (os.path.realpath(sys.executable), os.getppid())
+
+
+def test_read_proc_missing_pid_none():
+    assert read_proc(2**22 + 1) is None  # above the kernel's pid_max ceiling
+
+
+def test_server_round_trip_and_permissions(start_server, tmp_path):
+    path = str(tmp_path / "api.sock")
+    server = start_server(RecordingHandler())
+
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    status, headers, body = request(path)
+
+    assert status == 200
+    assert headers["Content-Length"] == str(len(body))
+    assert headers["Connection"] == "close"
+    assert json.loads(body)["chain"][0] == os.path.basename(os.path.realpath(sys.executable))
+    server.stop()
+    assert not os.path.lexists(path)
+
+
+def test_server_passes_request_fields(start_server, tmp_path):
+    path = str(tmp_path / "api.sock")
+    handler = RecordingHandler()
+    start_server(handler)
+
+    request(path, "POST", "/v1/sessions?x=1", body=b'{"a": 1}', headers={"X-Thing": "v"})
+
+    [received] = handler.requests
+    assert (received.method, received.path, received.body) == (
+        "POST",
+        "/v1/sessions?x=1",
+        b'{"a": 1}',
+    )
+    assert received.headers["x-thing"] == "v"
+
+
+def test_server_serializes_utf8_and_empty_body(start_server, tmp_path):
+    path = str(tmp_path / "api.sock")
+    handler = RecordingHandler(ApiResponse(201, {"text": "🤖 ñ"}, {"content-type": "x/y"}))
+    start_server(handler)
+
+    status, headers, body = request(path)
+    assert (status, headers["Content-Type"], json.loads(body.decode("utf-8"))) == (
+        201,
+        "x/y",
+        {"text": "🤖 ñ"},
+    )
+
+    handler.response = ApiResponse(204, None, {})
+    status, headers, body = request(path)
+    assert (status, headers["Content-Length"], body) == (204, "0", b"")
+
+
+@pytest.mark.parametrize("expect", ["", "Expect: 100-continue\r\n"])  # curl sends Expect
+def test_server_rejects_oversized_body_413(start_server, tmp_path, expect):
+    path = str(tmp_path / "api.sock")
+    handler = RecordingHandler()
+    start_server(handler)
+
+    head, body = raw_exchange(
+        path,
+        f"POST /v1/sessions HTTP/1.1\r\nHost: x\r\n{expect}"
+        f"Content-Length: {MAX_BODY_BYTES + 1}\r\n\r\n".encode(),
+    )
+
+    assert head.startswith("HTTP/1.1 413 ")
+    assert f"content-type: {PROBLEM}" in head.lower()
+    assert json.loads(body)["status"] == 413
+    assert handler.requests == []
+
+
+def test_server_accepts_body_at_limit(start_server, tmp_path):
+    path = str(tmp_path / "api.sock")
+    handler = RecordingHandler()
+    start_server(handler)
+
+    status, _, _ = request(path, "POST", "/v1/sessions", body=b"x" * MAX_BODY_BYTES)
+
+    assert status == 200
+    assert len(handler.requests[0].body) == MAX_BODY_BYTES
+
+
+@pytest.mark.parametrize("length", ["abc", "-1", "5_0", "+5"])
+def test_server_rejects_invalid_content_length_400(start_server, tmp_path, length):
+    path = str(tmp_path / "api.sock")
+    handler = RecordingHandler()
+    start_server(handler)
+
+    head, body = raw_exchange(
+        path, f"POST /v1 HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\n\r\n".encode()
+    )
+
+    assert head.startswith("HTTP/1.1 400 ")
+    assert json.loads(body)["status"] == 400
+    assert handler.requests == []
+
+
+def test_server_rejects_foreign_uid_403(start_server, tmp_path, monkeypatch):
+    path = str(tmp_path / "api.sock")
+    handler = RecordingHandler()
+    monkeypatch.setattr(
+        local_api_server, "peer_credentials", lambda sock: (os.getpid(), os.getuid() + 1)
+    )
+    start_server(handler)
+
+    status, headers, body = request(path)
+
+    assert status == 403
+    assert headers["Content-Type"] == PROBLEM
+    assert headers["Connection"] == "close"
+    assert json.loads(body)["status"] == 403
+    assert handler.requests == []
+
+
+def test_server_handler_error_becomes_500(start_server, tmp_path):
+    path = str(tmp_path / "api.sock")
+
+    def failing(request):
+        raise RuntimeError("boom")
+
+    start_server(failing)
+
+    status, headers, body = request(path)
+
+    assert (status, headers["Content-Type"], json.loads(body)["status"]) == (500, PROBLEM, 500)
+
+
+def test_server_stop_without_start_is_safe(tmp_path):
+    server = LocalApiServer(str(tmp_path / "api.sock"), RecordingHandler())
+
+    server.stop()
+    server.stop()
+
+
+def test_server_stop_is_idempotent_and_ends_thread(start_server, tmp_path):
+    server = start_server(RecordingHandler())
+    before = {t.name for t in threading.enumerate()}
+
+    server.stop()
+    server.stop()
+
+    assert not os.path.lexists(tmp_path / "api.sock")
+    assert "local-api-server" in before
+    assert "local-api-server" not in {t.name for t in threading.enumerate()}
+
+
+def test_server_stop_keeps_file_it_did_not_create(start_server, tmp_path):
+    path = tmp_path / "api.sock"
+    server = start_server(RecordingHandler())
+    path.unlink()
+    path.write_text("someone else's file")
+
+    server.stop()
+
+    assert path.read_text() == "someone else's file"
