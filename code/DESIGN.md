@@ -111,34 +111,36 @@ python3 -m pytest                        # corre los tests de lógica pura
 - **`meeting_dialog.py`** — diálogo modal de alta/edición (Cancelar / Guardar, y Borrar
   con confirmación al editar): título, fecha, hora, duración, repetición, aviso previo,
   sonido, enlace y notas. La validación está en `validate_meeting_form` (pura).
-- **`local_api_sessions.py`** — pure logic of the local API (no I/O, no GTK, tested): token
-  creation (`secrets.token_urlsafe(32)`, only the SHA-256 is kept, compared with
-  `hmac.compare_digest`), expiry, grants intersected with the config at request time, login
-  rate limiting (one pending login, 3 denials/timeouts in 10 min lock logins for 10 min) and
-  the 120 posts/min per-session limiter. Guarded by a lock: used from several request threads.
-- **`local_api_routes.py`** — maps (method, path, headers, body) to a response, with the
-  services injected (sessions, config snapshot, Rocket.Chat access, approval callback).
-  Validation, the `🤖 [<clientName>] ` marker and `application/problem+json` errors live here.
-  The `ROUTES` table generates `GET /v1`, the reference for clients; a test checks that every
-  route is listed.
-- **`local_api_server.py`** — thin I/O layer: HTTP/1.1 over the Unix socket
-  `$XDG_RUNTIME_DIR/mk96-rocket-tool/api.sock` (dir `0700`, socket `0600`, no fallback without
-  `XDG_RUNTIME_DIR`), stale-socket detection, `SO_PEERCRED` to get the calling process chain,
-  threaded server, 1 MB body guard. Request threads never touch GTK: `app.py` bridges to the
-  main thread (`GLib.idle_add`) to open the approval dialog.
-- **`api_approval_dialog.py`** — popup shown when a local program asks for a session: client
-  name, process chain and exposed rooms, with read/post checkboxes to narrow the grants;
-  auto-denies after 60 s. Opened with `GLib.idle_add` so it gets focus. Only collects the
-  decision; `app.py` creates the session.
-- **`local_api_window.py`** — "API local" tab of the settings window: switch, session TTL,
-  read limit, exposed rooms with read/post permissions, and the active sessions with revoke.
-  Only edits the config and reports through callbacks; `app.py` owns the server and sessions.
-  The room picker (`gtk_helpers.open_room_picker`) was moved to `gtk_helpers.py` and is shared
-  with the Alertas panel.
-- **Local API wiring** — `app.py` starts/stops the server when `api_local.activa` changes and
-  hands the request threads a copy of the `api_local` section (swapped under a lock);
-  `tray.py` shows an "API local" submenu (one entry per session to revoke, plus "Revocar
-  todas") only while the API is on.
+- **`local_api_sessions.py`** — lógica pura de la API local (sin E/S ni GTK, testeada):
+  creación de tokens (`secrets.token_urlsafe(32)`, solo se guarda el SHA-256, comparado con
+  `hmac.compare_digest`), caducidad, permisos intersectados con la config en cada petición,
+  limitación de inicios de sesión (uno pendiente; 3 denegaciones/caducidades en 10 min
+  bloquean los inicios 10 min) y limitador de 120 publicaciones/min por sesión. Protegida con
+  un lock: la usan varios hilos de petición.
+- **`local_api_routes.py`** — convierte (método, ruta, cabeceras, cuerpo) en una respuesta,
+  con los servicios inyectados (sesiones, copia de la config, acceso a Rocket.Chat, callback
+  de aprobación). Aquí viven la validación, la marca `🤖 [<clientName>] ` y los errores
+  `application/problem+json`. La tabla `ROUTES` genera `GET /v1`, la referencia para los
+  clientes; un test comprueba que todas las rutas aparecen.
+- **`local_api_server.py`** — capa fina de E/S: HTTP/1.1 sobre el socket Unix
+  `$XDG_RUNTIME_DIR/mk96-rocket-tool/api.sock` (carpeta `0700`, socket `0600`, sin alternativa
+  si falta `XDG_RUNTIME_DIR`), detección de socket obsoleto, `SO_PEERCRED` para obtener la
+  cadena de procesos que llama, servidor con hilos y límite de cuerpo de 1 MB. Los hilos de
+  petición nunca tocan GTK: `app.py` pasa al hilo principal (`GLib.idle_add`) para abrir el
+  diálogo de aprobación.
+- **`api_approval_dialog.py`** — ventana que aparece cuando un programa local pide una
+  sesión: nombre del cliente, cadena de procesos y salas expuestas, con casillas de
+  leer/publicar para reducir los permisos; deniega sola a los 60 s. Se abre con
+  `GLib.idle_add` para que reciba el foco. Solo recoge la decisión; `app.py` crea la sesión.
+- **`local_api_window.py`** — pestaña "API local" de la ventana de Configuración: interruptor,
+  duración de sesión, límite de lectura, salas expuestas con permisos de leer/publicar y
+  sesiones activas con revocación. Solo edita la config y avisa por callbacks; `app.py` es
+  dueña del servidor y de las sesiones. El selector de salas (`gtk_helpers.open_room_picker`)
+  se movió a `gtk_helpers.py` y lo comparte el panel Alertas.
+- **Conexión de la API local** — `app.py` arranca/para el servidor cuando cambia
+  `api_local.activa` y entrega a los hilos de petición una copia de la sección `api_local`
+  (se sustituye bajo un lock); `tray.py` muestra un submenú "API local" (una entrada por
+  sesión para revocarla, más "Revocar todas") solo mientras la API está activa.
 
 ## Almacenamiento y persistencia
 
@@ -146,10 +148,10 @@ python3 -m pytest                        # corre los tests de lógica pura
 - **Config no sensible**: `~/.config/mk96-app-debian-rocket-tool/config.yaml`.
 - **Reuniones**: `reuniones` en el mismo `config.yaml` -sin credenciales, así que no
   pasa por Secret Service.
-- **Local API**: `api_local` in the same `config.yaml` (`activa`, `ttl_horas`,
-  `max_mensajes_lectura`, `salas` with `leer`/`publicar`); off by default, no rooms exposed.
-  Tokens are never stored: only the SHA-256 of each session token lives in memory and
-  sessions are lost on restart.
+- **API local**: `api_local` en el mismo `config.yaml` (`activa`, `ttl_horas`,
+  `max_mensajes_lectura`, `salas` con `leer`/`publicar`); desactivada por defecto y sin salas
+  expuestas. Los tokens nunca se guardan: solo el SHA-256 de cada token de sesión vive en
+  memoria y las sesiones se pierden al reiniciar.
 - **Sonidos de usuario**: `~/.local/share/mk96-app-debian-rocket-tool/sounds/user/` — el
   paquete Debian nunca escribe ni limpia ahí, así que sobrevive a actualizaciones,
   reinstalaciones o `apt purge` seguido de reinstalación.
