@@ -137,3 +137,25 @@ def test_status_lines_error_shows_server_and_message():
 
 def test_status_lines_error_without_message_has_fallback():
     assert build_status_lines([_conn(connected=False)]) == ["Trabajo: sin conexión"]
+
+
+# -- submenú "API local" ----------------------------------------------------------------
+
+from mk96_app_debian_rocket_tool.tray import REVOKE_ALL_LABEL, build_api_menu_rows
+
+
+def test_tray_api_submenu_hidden_when_api_off():
+    assert build_api_menu_rows([("s1", "cli · curl · caduca 18:40")], visible=False) == []
+
+
+def test_build_api_menu_rows_visible_lists_sessions_then_revoke_all():
+    rows = [("s1", "uno · curl · caduca 18:40"), ("s2", "dos · python3 · caduca 19:00")]
+    assert build_api_menu_rows(rows, visible=True) == [
+        "uno · curl · caduca 18:40",
+        "dos · python3 · caduca 19:00",
+        REVOKE_ALL_LABEL,
+    ]
+
+
+def test_build_api_menu_rows_visible_without_sessions_keeps_revoke_all():
+    assert build_api_menu_rows([], visible=True) == [REVOKE_ALL_LABEL]

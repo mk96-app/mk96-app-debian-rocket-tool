@@ -1,9 +1,10 @@
 """Icono de bandeja (AyatanaAppIndicator3) con el estado de conexión, las notificaciones
-especiales recientes, los avisos de reuniones (pendientes y próximas) y el acceso a las
-ventana de configuración (servidores, alertas y reuniones).
+especiales recientes, los avisos de reuniones (pendientes y próximas), las sesiones de la
+API local y el acceso a las ventana de configuración (servidores, alertas y reuniones).
 """
 
 import os
+from collections.abc import Callable
 
 import gi
 
@@ -18,6 +19,7 @@ APP_ID = "mk96-app-debian-rocket-tool"
 ICON_NAME = "mk96-app-debian-rocket-tool-symbolic"
 ICONS_DIR = os.path.join(os.path.dirname(__file__), "icons")
 MAX_RECENT_ITEMS = 10
+REVOKE_ALL_LABEL = "Revocar todas"
 
 
 def add_to_recent(recent: list, etiqueta: str, rid: str, max_items: int = MAX_RECENT_ITEMS) -> list:
@@ -67,6 +69,14 @@ def build_status_lines(connections: list) -> list:
     return lines
 
 
+def build_api_menu_rows(rows: list[tuple[str, str]], visible: bool) -> list[str]:
+    """Labels of the "API local" submenu: one per session (rows: (session_id, label)) and
+    then "Revocar todas"; empty when the submenu is hidden (API off)."""
+    if not visible:
+        return []
+    return [label for _session_id, label in rows] + [REVOKE_ALL_LABEL]
+
+
 class Tray:
     def __init__(
         self,
@@ -94,6 +104,10 @@ class Tray:
         self._on_toggle_rule = None
         self._pending_meetings = []  # avisos disparados sin descartar: {id, titulo, enlace}
         self._upcoming_meetings = []  # próximas 1-3, solo informativas: {id, titulo, hora_texto}
+        self._api_rows: list[tuple[str, str]] = []  # (session_id, label) of local API sessions
+        self._api_visible = False
+        self._on_revoke_api_session: Callable[[str], None] | None = None
+        self._on_revoke_all_api_sessions: Callable[[], None] | None = None
 
         self._menu = Gtk.Menu()
         self._indicator = AyatanaAppIndicator3.Indicator.new(
@@ -160,6 +174,46 @@ class Tray:
             return
         self._upcoming_meetings = upcoming
         self.rebuild_menu()
+
+    def set_api_sessions(
+        self,
+        rows: list[tuple[str, str]],
+        on_revoke: Callable[[str], None],
+        on_revoke_all: Callable[[], None],
+        visible: bool,
+    ) -> None:
+        """Local API sessions (rows: (session_id, label)). Called on every scheduler tick,
+        so the menu is only rebuilt when something changed."""
+        self._on_revoke_api_session = on_revoke
+        self._on_revoke_all_api_sessions = on_revoke_all
+        if (rows, visible) == (self._api_rows, self._api_visible):
+            return
+        self._api_rows = list(rows)
+        self._api_visible = visible
+        self.rebuild_menu()
+
+    def _build_api_item(self) -> Gtk.MenuItem:
+        api_item = Gtk.MenuItem(label="API local")
+        api_submenu = Gtk.Menu()
+        for session_id, label in self._api_rows:
+            label_item = Gtk.MenuItem(label=label)
+            label_item.set_sensitive(False)
+            api_submenu.append(label_item)
+            api_submenu.append(
+                make_action_item(
+                    "  Revocar",
+                    lambda session_id=session_id: self._on_revoke_api_session(session_id),
+                )
+            )
+        if self._api_rows:
+            api_submenu.append(Gtk.SeparatorMenuItem())
+        revoke_all_item = make_action_item(
+            REVOKE_ALL_LABEL, lambda: self._on_revoke_all_api_sessions()
+        )
+        revoke_all_item.set_sensitive(bool(self._api_rows))
+        api_submenu.append(revoke_all_item)
+        api_item.set_submenu(api_submenu)
+        return api_item
 
     def rebuild_menu(self) -> None:
         for child in self._menu.get_children():
@@ -246,6 +300,8 @@ class Tray:
         )
         meetings_item.set_submenu(meetings_submenu)
         self._menu.append(meetings_item)
+        if build_api_menu_rows(self._api_rows, self._api_visible):
+            self._menu.append(self._build_api_item())
         self._menu.append(Gtk.SeparatorMenuItem())
 
         tools_item = Gtk.MenuItem(label="Herramientas")
