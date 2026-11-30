@@ -1,8 +1,8 @@
-"""Diálogo de aprobación de sesión de la API local.
+"""Approval dialog for local API sessions.
 
-Lo abre la app (hilo principal, vía GLib.idle_add) cuando un programa local pide una
-sesión: el dueño permite o deniega y elige qué salas expuestas puede leer/publicar. Aquí
-solo se recoge la decisión -crear la sesión lo hace quien lo abre.
+The app opens it (main thread, via GLib.idle_add) when a local program asks for a
+session: the owner allows or denies it and picks which exposed rooms it can read/post.
+It only collects the decision; creating the session is up to whoever opens it.
 """
 
 import logging
