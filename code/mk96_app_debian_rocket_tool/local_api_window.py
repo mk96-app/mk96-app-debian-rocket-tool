@@ -32,18 +32,28 @@ STATUS_CONNECTED = "conectado"
 STATUS_ERROR_MARKUP = '<span foreground="#c01c28">{}</span>'
 
 
-def describe_session(
-    client_name: str, process_chain: list[str], expires_at: datetime, now: datetime
-) -> str:
-    """One-line session summary: `client · a ← b ← c · caduca HH:MM` (local time; the
-    date `dd/mm` is added when the expiry is not today)."""
+def _expiry_text(expires_at: datetime, now: datetime) -> str:
+    """`caduca HH:MM` in local time, with the date `dd/mm` when the expiry is not today."""
     expires_local = expires_at.astimezone()
     if expires_local.date() == now.astimezone().date():
         when = f"{expires_local:%H:%M}"
     else:
         when = f"{expires_local:%d/%m %H:%M}"
+    return f"caduca {when}"
+
+
+def describe_session(
+    client_name: str, process_chain: list[str], expires_at: datetime, now: datetime
+) -> str:
+    """One-line session summary: `client · a ← b ← c · caduca HH:MM` (local time; the
+    date `dd/mm` is added when the expiry is not today)."""
     chain = CHAIN_SEPARATOR.join(process_chain) if process_chain else UNKNOWN_PROCESS
-    return SESSION_FIELD_SEPARATOR.join((client_name, chain, f"caduca {when}"))
+    return SESSION_FIELD_SEPARATOR.join((client_name, chain, _expiry_text(expires_at, now)))
+
+
+def describe_session_short(client_name: str, expires_at: datetime, now: datetime) -> str:
+    """Tray label: `client · caduca HH:MM`, same expiry rules as describe_session."""
+    return SESSION_FIELD_SEPARATOR.join((client_name, _expiry_text(expires_at, now)))
 
 
 def describe_exposure_room(exposure: dict) -> str:

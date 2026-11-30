@@ -25,7 +25,11 @@ from gi.repository import GLib, Gtk
 from mk96_app_debian_rocket_tool import config as config_module
 from mk96_app_debian_rocket_tool import gtk_helpers, secret_store
 from mk96_app_debian_rocket_tool import meetings as meetings_module
-from mk96_app_debian_rocket_tool.api_approval_dialog import DECISION_TIMEOUT, ApprovalDialog
+from mk96_app_debian_rocket_tool.api_approval_dialog import (
+    DECISION_DENIED,
+    DECISION_TIMEOUT,
+    ApprovalDialog,
+)
 from mk96_app_debian_rocket_tool.async_utils import run_in_thread
 from mk96_app_debian_rocket_tool.chat_window import ChatWindow
 from mk96_app_debian_rocket_tool.gtk_helpers import notify_error, notify_message
@@ -49,7 +53,7 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     SessionStore,
     utc_now,
 )
-from mk96_app_debian_rocket_tool.local_api_window import describe_session
+from mk96_app_debian_rocket_tool.local_api_window import describe_session, describe_session_short
 from mk96_app_debian_rocket_tool.meeting_scheduler import MeetingScheduler
 from mk96_app_debian_rocket_tool.notifier import notify_meeting_reminder, notify_special_message
 from mk96_app_debian_rocket_tool.poller import Poller
@@ -130,16 +134,39 @@ class ConnectionRoomService:
 
 
 @dataclass
-class _PendingApproval:
-    """State shared by a request thread waiting for an approval and the main thread
-    showing the dialog. `lock` makes "decided" vs "given up" a single choice."""
+class PendingApproval:
+    """One login waiting for the owner, shared by the request thread that waits and the
+    main thread that shows the dialog. The first of `resolve` (a decision) and `abandon`
+    (the waiter gave up) wins; a decision after giving up grants nothing.
 
+    `generation` is the API run the request belongs to: a dialog queued before the API
+    was stopped must not open afterwards."""
+
+    client_name: str
+    process_chain: list[str]
+    exposures: list[dict]
+    generation: int
     lock: threading.Lock = field(default_factory=threading.Lock)
     decided: threading.Event = field(default_factory=threading.Event)
     result: tuple[str, dict[str, Grant]] = (DECISION_TIMEOUT, {})
-    abandoned: bool = False  # the waiter gave up: a later decision must grant nothing
+    abandoned: bool = False
     dialog: ApprovalDialog | None = None  # main thread only
     dialog_done: bool = False  # main thread only: the dialog already called on_done
+
+    def resolve(self, decision: str, grants: dict[str, Grant]) -> None:
+        with self.lock:
+            if self.abandoned or self.decided.is_set():
+                return
+            self.result = (decision, grants)
+            self.decided.set()
+
+    def abandon(self) -> bool:
+        """Gives up waiting; False when a decision had already arrived."""
+        with self.lock:
+            if self.decided.is_set():
+                return False
+            self.abandoned = True
+            return True
 
 
 class Application:
@@ -162,7 +189,9 @@ class Application:
         self._api_sessions: SessionStore | None = None
         self._api_status: str | None = None  # error shown in the tab, None when fine
         self._api_rows: list[tuple[str, str]] = []
-        self._pending_approval: _PendingApproval | None = None
+        self._pending_approval: PendingApproval | None = None
+        # Bumped on every stop, so approvals queued by a stopped run are refused.
+        self._api_generation = 0
 
         self._tray = Tray(
             self._open_settings,
@@ -666,13 +695,21 @@ class Application:
             return
 
         sessions = SessionStore()
+        generation = self._api_generation
+
+        def request_approval(
+            client_name: str, process_chain: list[str], exposures: list[dict]
+        ) -> tuple[str, dict[str, Grant]]:
+            pending = PendingApproval(client_name, process_chain, exposures, generation)
+            return self._request_approval(pending)
+
         routes = LocalApiRoutes(
             sessions,
             LoginGuard(),
             PostRateLimiter(),
             self._api_settings,
             ConnectionRoomService(self._connections.get),
-            self._request_approval,
+            request_approval,
             path,
         )
         server = LocalApiServer(path, lambda request: self._handle_api_request(routes, request))
@@ -689,6 +726,7 @@ class Application:
 
     def _stop_local_api(self) -> None:
         """Stops the server, drops every session and denies a pending approval."""
+        self._api_generation += 1
         self._deny_pending_approval()
         server, self._api_server = self._api_server, None
         sessions, self._api_sessions = self._api_sessions, None
@@ -725,8 +763,15 @@ class Application:
             )
             for session in sessions
         ]
+        tray_rows = [
+            (
+                session.session_id,
+                describe_session_short(session.client_name, session.expires_at, now),
+            )
+            for session in sessions
+        ]
         self._tray.set_api_sessions(
-            rows,
+            tray_rows,
             self._revoke_api_session,
             self._revoke_all_api_sessions,
             visible=self._api_server is not None,
@@ -748,42 +793,43 @@ class Application:
             log.info("Local API sessions revoked by the owner")
         self._refresh_api_sessions()
 
-    def _request_approval(
-        self, client_name: str, process_chain: list[str], exposures: list[dict]
-    ) -> tuple[str, dict[str, Grant]]:
+    def _request_approval(self, pending: PendingApproval) -> tuple[str, dict[str, Grant]]:
         """`ApprovalFn` of the routes. Runs on a request thread: shows the dialog on the
         main thread and waits for its decision, at most APPROVAL_WAIT_S."""
-        pending = _PendingApproval()
+        GLib.idle_add(self._open_approval_dialog, pending)
+        if pending.decided.wait(APPROVAL_WAIT_S) or not pending.abandon():
+            return pending.result
+        log.warning("Local API approval got no answer in %d s; closing the dialog", APPROVAL_WAIT_S)
+        GLib.idle_add(self._close_abandoned_approval, pending)
+        return DECISION_TIMEOUT, {}
+
+    def _open_approval_dialog(self, pending: PendingApproval) -> bool:
+        """Main thread (idle callback)."""
+        if pending.abandoned:
+            return GLib.SOURCE_REMOVE
+        if pending.generation != self._api_generation:
+            log.info("Local API approval refused: the API was stopped before it was shown")
+            pending.resolve(DECISION_DENIED, {})
+            return GLib.SOURCE_REMOVE
 
         def on_done(decision: str, grants: dict[str, Grant]) -> None:
             pending.dialog_done = True
             if self._pending_approval is pending:
                 self._pending_approval = None
-            with pending.lock:
-                if pending.abandoned:
-                    return
-                pending.result = (decision, grants)
-                pending.decided.set()
+            pending.resolve(decision, grants)
 
-        def open_dialog() -> bool:
-            with pending.lock:
-                if pending.abandoned:
-                    return GLib.SOURCE_REMOVE
-            pending.dialog = ApprovalDialog(client_name, process_chain, exposures, on_done)
-            self._pending_approval = pending
+        try:
+            pending.dialog = ApprovalDialog(
+                pending.client_name, pending.process_chain, pending.exposures, on_done
+            )
+        except Exception:  # noqa: BLE001 - idle callback: nobody else would see it
+            log.exception("Local API approval dialog could not be opened; denying the login")
+            pending.resolve(DECISION_DENIED, {})
             return GLib.SOURCE_REMOVE
+        self._pending_approval = pending
+        return GLib.SOURCE_REMOVE
 
-        GLib.idle_add(open_dialog)
-        decided = pending.decided.wait(APPROVAL_WAIT_S)
-        with pending.lock:
-            if decided or pending.decided.is_set():
-                return pending.result
-            pending.abandoned = True
-        log.warning("Local API approval got no answer in %d s; closing the dialog", APPROVAL_WAIT_S)
-        GLib.idle_add(self._close_abandoned_approval, pending)
-        return DECISION_TIMEOUT, {}
-
-    def _close_abandoned_approval(self, pending: _PendingApproval) -> bool:
+    def _close_abandoned_approval(self, pending: PendingApproval) -> bool:
         # `abandoned` is set, so the decision this produces is ignored.
         if pending.dialog is not None and not pending.dialog_done:
             pending.dialog.response(Gtk.ResponseType.CANCEL)
