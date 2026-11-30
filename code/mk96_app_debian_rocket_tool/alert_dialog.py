@@ -11,11 +11,12 @@ from gi.repository import GLib, Gtk
 
 from mk96_app_debian_rocket_tool import sound_manager
 from mk96_app_debian_rocket_tool.config import find_room_rule
-from mk96_app_debian_rocket_tool.gtk_helpers import open_sound_picker, show_error_dialog
+from mk96_app_debian_rocket_tool.gtk_helpers import (
+    open_room_picker,
+    open_sound_picker,
+    show_error_dialog,
+)
 from mk96_app_debian_rocket_tool.sound_manager import sonido_display_name
-
-ROOM_GROUP_ORDER = ("c", "p", "d")
-ROOM_GROUP_LABELS = {"c": "Canales", "p": "Privados", "d": "Mensajes directos"}
 
 
 def validate_alert(tipo: str, room, sonido_id, duplicate_room: bool):
@@ -319,98 +320,12 @@ class AlertDialog(Gtk.Dialog):
         self._room_popover.popdown()
 
     def _open_room_picker(self) -> None:
-        """Árbol plegable de todas las salas conocidas, agrupadas por tipo, con un
-        buscador que filtra en vivo. No hace ninguna petición nueva."""
-        dialog = Gtk.Dialog(title="Elegir sala o persona", transient_for=self, modal=True)
-        dialog.add_buttons(
-            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Seleccionar", Gtk.ResponseType.OK
-        )
-        dialog.set_default_size(420, 480)
-
-        search_entry = Gtk.SearchEntry()
-        search_entry.set_placeholder_text("Buscar sala o persona...")
-        dialog.get_content_area().pack_start(search_entry, False, False, 6)
-
-        # Columnas: texto a mostrar (markup), room_id (None en las filas de categoría),
-        # texto en minúsculas contra el que se compara el buscador.
-        store = Gtk.TreeStore(str, str, str)
-
-        grouped = {}
-        for room in self._known_rooms:
-            grouped.setdefault(room.get("tipo"), []).append(room)
-
-        for tipo in ROOM_GROUP_ORDER:
-            rooms = grouped.get(tipo, [])
-            if not rooms:
-                continue
-            label = ROOM_GROUP_LABELS[tipo]
-            category_iter = store.append(None, [f"<b>{label}</b>", None, label.lower()])
-            for room in sorted(rooms, key=lambda r: r["nombre"].lower()):
-                texto = (
-                    f'{GLib.markup_escape_text(room["nombre"])}  '
-                    f'<small><span foreground="#888888">({room["room_id"]})</span></small>'
-                )
-                busqueda = f'{room["nombre"]} {room["room_id"]}'.lower()
-                store.append(category_iter, [texto, room["room_id"], busqueda])
-
-        def visible_func(model, tree_iter, _data):
-            query = search_entry.get_text().strip().lower()
-            if not query:
-                return True
-            if query in model[tree_iter][2]:
-                return True
-            child = model.iter_children(tree_iter)
-            while child is not None:
-                if visible_func(model, child, _data):
-                    return True
-                child = model.iter_next(child)
-            return False
-
-        filtered = store.filter_new()
-        filtered.set_visible_func(visible_func)
-
-        treeview = Gtk.TreeView(model=filtered)
-        treeview.set_headers_visible(False)
-        treeview.append_column(Gtk.TreeViewColumn("", Gtk.CellRendererText(), markup=0))
-
-        def on_search_changed(_entry):
-            filtered.refilter()
-            if search_entry.get_text().strip():
-                treeview.expand_all()
-            else:
-                treeview.collapse_all()
-
-        search_entry.connect("search-changed", on_search_changed)
-
-        scroller = Gtk.ScrolledWindow()
-        scroller.set_min_content_height(360)
-        scroller.add(treeview)
-        dialog.get_content_area().pack_start(scroller, True, True, 0)
-
-        def get_selected_room_id():
-            model, tree_iter = treeview.get_selection().get_selected()
-            if tree_iter is None:
-                return None
-            return model[tree_iter][1]
-
-        treeview.connect(
-            "row-activated",
-            lambda _tv, _path, _col: dialog.response(Gtk.ResponseType.OK)
-            if get_selected_room_id()
-            else None,
-        )
-
-        dialog.show_all()
-        response = dialog.run()
-        selected_room_id = get_selected_room_id() if response == Gtk.ResponseType.OK else None
-        dialog.destroy()
-
-        if selected_room_id is not None:
-            room = next((r for r in self._known_rooms if r["room_id"] == selected_room_id), None)
-            if room is not None:
-                descripcion = room.get("descripcion", room["nombre"])
-                self._selected_room = (room["room_id"], descripcion)
-                self._set_room_search_text(descripcion)
+        """Abre el selector de salas compartido y vuelca la elegida en el formulario."""
+        room = open_room_picker(self, self._known_rooms)
+        if room is not None:
+            descripcion = room.get("descripcion", room["nombre"])
+            self._selected_room = (room["room_id"], descripcion)
+            self._set_room_search_text(descripcion)
 
     # -- Resultado ---------------------------------------------------------------------
 

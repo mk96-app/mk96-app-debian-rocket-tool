@@ -436,8 +436,18 @@ class Application:
                 "on_delete_server": self._delete_server,
             }
             alert_callbacks = {"on_config_changed": self._on_config_changed}
+            # Sessions and the API server are wired to the tab later; until then
+            # revoking has nothing to revoke.
+            api_callbacks = {
+                "on_config_changed": self._on_config_changed,
+                "on_revoke": lambda _session_id: None,
+            }
             self._settings_window = SettingsWindow(
-                self._config, server_callbacks, alert_callbacks, self._on_meetings_changed
+                self._config,
+                server_callbacks,
+                alert_callbacks,
+                self._on_meetings_changed,
+                api_callbacks,
             )
             self._settings_window.connect("destroy", self._on_settings_closed)
             self._sync_window_statuses(self._settings_window)
