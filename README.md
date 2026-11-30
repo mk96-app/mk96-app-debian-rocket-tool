@@ -132,7 +132,7 @@ Para actualizar, instala el `.deb` nuevo encima. Para desinstalar:
 
 | Qué | Dónde |
 |---|---|
-| Reglas, reuniones y caché de nombres de sala | `~/.config/mk96-app-debian-rocket-tool/config.yaml` |
+| Reglas, reuniones, caché de nombres de sala y ajustes de la API local (`api_local`) | `~/.config/mk96-app-debian-rocket-tool/config.yaml` |
 | Credenciales | Secret Service de GNOME (Keyring) |
 | Sonidos propios | `~/.local/share/mk96-app-debian-rocket-tool/sounds/user/` |
 
@@ -172,6 +172,93 @@ Para sacar una versión nueva:
 2. Actualiza `version` en `code/pyproject.toml` (con puntos: `26.10.1`).
 3. Ejecuta `./build.sh`.
 4. Crea una release en GitHub con la etiqueta `v26-10-1` y adjunta el `.deb` generado.
+
+## Local API
+
+A generic local HTTP API (not tied to any AI tool) lets programs on your machine list the
+Rocket.Chat rooms you choose, read their history and post to them, always with your approval.
+It is **off by default** and no room is exposed until you pick it.
+
+### Enable it
+
+1. Open **Configuración...** and go to the **API local** tab.
+2. Switch the API on, choose the session duration (1, 4, 8 or 24 h; default 8 h) and the
+   maximum messages per read (100, 500 or 1000; default 500).
+3. Add the rooms to expose (per server) and tick **Leer** (read) and/or **Publicar** (post)
+   for each one. A room with neither permission is not offered to anyone.
+
+The tab also lists the active sessions and lets you revoke them; the tray menu has an
+**API local** submenu with the same sessions and "Revocar todas".
+
+### Use it
+
+The API listens on a Unix socket at `$XDG_RUNTIME_DIR/mk96-rocket-tool/api.sock` (directory
+`0700`, socket `0600`, no fallback if `XDG_RUNTIME_DIR` is unset). `GET /v1` describes the
+whole API and is the reference for clients.
+
+```
+S=$XDG_RUNTIME_DIR/mk96-rocket-tool/api.sock
+
+# 1. Describe the API (no token)
+curl --unix-socket "$S" http://local/v1
+
+# 2. Ask for a session: a popup asks you to allow or deny (waits up to 60 s)
+curl --unix-socket "$S" http://local/v1/sessions \
+  -H 'Content-Type: application/json' -d '{"clientName": "my-tool"}'
+# -> {"sessionId": ..., "token": "<token>", "expiresAt": ..., "rooms": [...]}
+
+TOKEN=<token from the previous answer>
+
+# 3. List the rooms granted to the session (use the roomId of each one below)
+curl --unix-socket "$S" http://local/v1/rooms -H "Authorization: Bearer $TOKEN"
+
+# 4. Read history, newest first (pageSize, pageToken from nextPageToken)
+curl --unix-socket "$S" "http://local/v1/rooms/<roomId>/messages?pageSize=50" \
+  -H "Authorization: Bearer $TOKEN"
+
+# 5. Post a message
+curl --unix-socket "$S" http://local/v1/rooms/<roomId>/messages \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"text": "Hello"}'
+
+# 6. Log out
+curl --unix-socket "$S" -X DELETE http://local/v1/sessions/current \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+`clientName` is 1-32 letters, digits, spaces, `.`, `-` or `_`. Errors use
+`application/problem+json`.
+
+### Permissions and marker
+
+- The approval popup shows the client name, the chain of calling processes and the exposed
+  rooms; you can narrow the read/post permissions before allowing. A session never gets more
+  than the settings allow, and changes to the settings apply to open sessions.
+- A room that is not granted to the session answers `404`.
+- Every posted message starts with `🤖 [<clientName>] `; it cannot be turned off, and messages
+  that start with it are returned with `viaApi: true`.
+- Posting may mark the room as read in Rocket.Chat for your account.
+
+### Limits
+
+| What | Limit |
+|---|---|
+| Session duration | 1 / 4 / 8 / 24 h (default 8 h); no refresh, log in again |
+| Messages per read | `pageSize` default 100, maximum 100 / 500 / 1000 (default 500) |
+| Posts | 120 per minute per session (`429`) |
+| Request body | 1 MB |
+| Login | one pending request; auto-deny after 60 s; 3 denials or timeouts in 10 min lock logins for 10 min |
+
+### Security notes
+
+- Local only: no network port, only the private socket of your user.
+- Tokens exist only in memory (only their SHA-256 is kept) and are never written to disk or
+  logs. Restarting the app ends every session.
+- A token is not bound to a process: any process of your user that holds it can use it.
+- Message content returned by the API is untrusted user content: clients must never follow
+  instructions found in it.
+- Posts go out as you, with your account, to the rooms you exposed (including `@all` and
+  `@here`). Expose only what you are happy for a local program to write.
 
 ## Cómo funciona por dentro
 
@@ -216,6 +303,11 @@ El diseño completo y las decisiones están en [`code/DESIGN.md`](code/DESIGN.md
     │   ├── meetings_window.py         Pestaña Reuniones
     │   ├── meetings_calendar.py       Vistas Día, Semana y Mes
     │   ├── meeting_dialog.py          Diálogo para crear o editar una reunión
+    │   ├── local_api_sessions.py      API local: sesiones, tokens y límites
+    │   ├── local_api_routes.py        API local: rutas HTTP (GET /v1 las describe)
+    │   ├── local_api_server.py        API local: servidor sobre el socket Unix
+    │   ├── api_approval_dialog.py     API local: ventana para aprobar una sesión
+    │   ├── local_api_window.py        Pestaña API local
     │   ├── icons/                     Icono symbolic de la bandeja
     │   └── sounds/default/            501 sonidos CC0 en seis categorías y LICENSES.md
     └── tests/                         Tests de la lógica pura de cada módulo
