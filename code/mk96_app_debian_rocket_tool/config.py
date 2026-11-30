@@ -5,6 +5,11 @@ Guarda la lista de servidores configurados (id, nombre visible, cuáles están a
 reglas de sonido (cada una asociada a un servidor_id) y una caché de nombres de sala para
 la UI. Las credenciales (URL del servidor, user id, Personal Access Token) viven en
 secret_store.py, indexadas por el mismo servidor_id -nunca aquí.
+
+La sección api_local configura la API local (socket Unix): si está activa (apagada por
+defecto), la duración de las sesiones, el máximo de mensajes por lectura y las salas
+expuestas con sus permisos de lectura/publicación. Nunca guarda tokens: de la sesión
+solo existe en memoria el hash.
 """
 
 import os
@@ -18,6 +23,12 @@ from mk96_app_debian_rocket_tool.quiet_hours import default_quiet_config, normal
 CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "mk96-app-debian-rocket-tool")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.yaml")
 
+API_TTL_HOURS_OPTIONS = (1, 4, 8, 24)
+API_DEFAULT_TTL_HOURS = 8
+API_READ_LIMIT_OPTIONS = (100, 500, 1000)
+API_DEFAULT_READ_LIMIT = 500
+API_DEFAULT_ROOM_TYPE = "c"
+
 
 def default_config() -> dict:
     return {
@@ -26,6 +37,7 @@ def default_config() -> dict:
         "salas_cache": {},
         "reuniones": [],
         "no_molestar": default_quiet_config(),
+        "api_local": normalize_api_local(None),
     }
 
 
@@ -56,6 +68,34 @@ def normalize_rule(raw_rule: dict) -> dict:
     }
 
 
+def normalize_exposure(raw: dict) -> dict:
+    """Sala expuesta por la API local; por defecto sin permisos."""
+    return {
+        "id": raw.get("id") or str(uuid.uuid4()),
+        "servidor_id": raw["servidor_id"],
+        "room_id": raw["room_id"],
+        "room_type": raw.get("room_type") or API_DEFAULT_ROOM_TYPE,
+        "nombre": raw.get("nombre", ""),
+        "leer": raw.get("leer", False),
+        "publicar": raw.get("publicar", False),
+    }
+
+
+def normalize_api_local(raw: dict | None) -> dict:
+    """Sección api_local con valores por defecto; opciones inválidas vuelven al defecto."""
+    raw = raw or {}
+    ttl = raw.get("ttl_horas")
+    limit = raw.get("max_mensajes_lectura")
+    return {
+        "activa": raw.get("activa", False),
+        "ttl_horas": ttl if ttl in API_TTL_HOURS_OPTIONS else API_DEFAULT_TTL_HOURS,
+        "max_mensajes_lectura": (
+            limit if limit in API_READ_LIMIT_OPTIONS else API_DEFAULT_READ_LIMIT
+        ),
+        "salas": [normalize_exposure(s) for s in raw.get("salas", []) or []],
+    }
+
+
 def parse_config(raw_text: str | None) -> dict:
     data = yaml.safe_load(raw_text) if raw_text else None
     data = data or {}
@@ -66,6 +106,7 @@ def parse_config(raw_text: str | None) -> dict:
     config["reglas"] = [normalize_rule(rule) for rule in data.get("reglas", []) or []]
     config["reuniones"] = [normalize_meeting(m) for m in data.get("reuniones", []) or []]
     config["no_molestar"] = normalize_quiet(data.get("no_molestar"))
+    config["api_local"] = normalize_api_local(data.get("api_local"))
     return config
 
 
@@ -114,3 +155,45 @@ def find_room_rule(config: dict, servidor_id: str, room_id: str) -> dict | None:
         ),
         None,
     )
+
+
+def find_exposure(config: dict, exposure_id: str) -> dict | None:
+    return next((e for e in config["api_local"]["salas"] if e["id"] == exposure_id), None)
+
+
+def add_exposure(config: dict, servidor_id: str, room: dict) -> dict:
+    """Expone una sala (item de RestClient.list_rooms()) sin permisos. Si ya estaba
+    expuesta en ese servidor, devuelve la existente sin cambiarla."""
+    existing = next(
+        (
+            e
+            for e in config["api_local"]["salas"]
+            if e["servidor_id"] == servidor_id and e["room_id"] == room["room_id"]
+        ),
+        None,
+    )
+    if existing is not None:
+        return existing
+    exposure = normalize_exposure(
+        {
+            "servidor_id": servidor_id,
+            "room_id": room["room_id"],
+            "room_type": room.get("tipo"),
+            "nombre": room.get("nombre", ""),
+        }
+    )
+    config["api_local"]["salas"].append(exposure)
+    return exposure
+
+
+def remove_exposure(config: dict, exposure_id: str) -> None:
+    config["api_local"]["salas"] = [
+        e for e in config["api_local"]["salas"] if e["id"] != exposure_id
+    ]
+
+
+def set_exposure_permissions(config: dict, exposure_id: str, leer: bool, publicar: bool) -> None:
+    exposure = find_exposure(config, exposure_id)
+    if exposure is not None:
+        exposure["leer"] = leer
+        exposure["publicar"] = publicar

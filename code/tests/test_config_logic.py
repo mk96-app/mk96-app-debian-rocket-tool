@@ -1,12 +1,19 @@
+import pytest
+
 from mk96_app_debian_rocket_tool.config import (
+    add_exposure,
     default_config,
+    find_exposure,
     find_room_rule,
     get_active_servers,
+    normalize_api_local,
     normalize_rule,
     normalize_server,
     parse_config,
+    remove_exposure,
     rules_for_server,
     serialize_config,
+    set_exposure_permissions,
     set_server_active,
 )
 from mk96_app_debian_rocket_tool.meetings import normalize_meeting
@@ -249,3 +256,70 @@ def test_serialize_and_parse_roundtrip_includes_meetings():
     )
     text = serialize_config(config)
     assert parse_config(text) == config
+
+
+def test_default_config_has_api_local_off_and_empty():
+    assert default_config()["api_local"] == {
+        "activa": False,
+        "ttl_horas": 8,
+        "max_mensajes_lectura": 500,
+        "salas": [],
+    }
+
+
+def test_parse_config_normalizes_api_local():
+    config = parse_config(
+        "api_local:\n"
+        "  activa: true\n"
+        "  ttl_horas: 3\n"
+        "  max_mensajes_lectura: 1000\n"
+        "  salas:\n"
+        "    - servidor_id: s1\n"
+        "      room_id: r1\n"
+        "      nombre: general\n"
+    )
+    api = config["api_local"]
+    assert api["activa"] is True
+    assert api["ttl_horas"] == 8
+    assert api["max_mensajes_lectura"] == 1000
+    assert api["salas"][0]["id"]
+    assert api["salas"][0]["room_type"] == "c"
+    assert api["salas"][0]["leer"] is False
+    assert api["salas"][0]["publicar"] is False
+
+
+@pytest.mark.parametrize("raw", [None, {}, {"ttl_horas": "x", "max_mensajes_lectura": 7}])
+def test_normalize_api_local_invalid_values_fall_back_to_defaults(raw):
+    api = normalize_api_local(raw)
+    assert api["ttl_horas"] == 8
+    assert api["max_mensajes_lectura"] == 500
+    assert api["activa"] is False
+
+
+@pytest.mark.parametrize("ttl", [1, 4, 8, 24])
+def test_normalize_api_local_keeps_valid_ttl(ttl):
+    assert normalize_api_local({"ttl_horas": ttl})["ttl_horas"] == ttl
+
+
+def test_add_exposure_is_idempotent_per_room():
+    config = default_config()
+    room = {"room_id": "r1", "nombre": "general", "tipo": "p", "descripcion": ""}
+    first = add_exposure(config, "s1", room)
+    second = add_exposure(config, "s1", room)
+    assert len(config["api_local"]["salas"]) == 1
+    assert second is first
+    assert first["leer"] is False and first["publicar"] is False
+    assert first["room_type"] == "p"
+    assert first["nombre"] == "general"
+
+
+def test_remove_and_set_permissions():
+    config = default_config()
+    room = {"room_id": "r1", "nombre": "general", "tipo": "c", "descripcion": ""}
+    exposure = add_exposure(config, "s1", room)
+    set_exposure_permissions(config, exposure["id"], True, False)
+    found = find_exposure(config, exposure["id"])
+    assert found["leer"] is True and found["publicar"] is False
+    remove_exposure(config, exposure["id"])
+    assert find_exposure(config, exposure["id"]) is None
+    assert config["api_local"]["salas"] == []
