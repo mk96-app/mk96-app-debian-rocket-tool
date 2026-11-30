@@ -64,6 +64,31 @@ def parse_history_messages(raw_messages: list) -> list:
     ]
 
 
+def parse_api_messages(raw_messages: list) -> list[dict]:
+    """Lógica pura: mensajes de la API (más recientes primero) -> formato de la API local,
+    en el mismo orden. Descarta los mensajes de sistema (los que llevan `t`)."""
+    return [
+        {
+            "id": message.get("_id"),
+            "sender": message.get("u", {}).get("username"),
+            "alias": message.get("alias"),
+            "text": message.get("msg", ""),
+            "attachments": [
+                {
+                    "title": attachment.get("title"),
+                    "titleLink": attachment.get("title_link"),
+                    "text": attachment.get("text"),
+                }
+                for attachment in message.get("attachments", [])
+            ],
+            "threadId": message.get("tmid"),
+            "ts": message.get("ts"),
+        }
+        for message in raw_messages
+        if not message.get("t")
+    ]
+
+
 def validate_server_url(server_url: str) -> str | None:
     """Mensaje de error si la URL no sirve para conectar, o None si es válida."""
     url = server_url.strip()
@@ -186,7 +211,8 @@ class RestClient:
         return response.get("update", []) + response.get("remove", [])
 
     def _history_page(
-        self, room_id: str, tipo: str, count: int, oldest: str | None, offset: int = 0
+        self, room_id: str, tipo: str, count: int, oldest: str | None, offset: int = 0,
+        latest: str | None = None,
     ) -> list:
         # Canales públicos ("c") usan channels.history, grupos privados ("p") usan
         # groups.history y DMs ("d") usan im.history -channels.history con un grupo
@@ -197,12 +223,19 @@ class RestClient:
             params["offset"] = offset
         if oldest:
             params["oldest"] = oldest
+        if latest:
+            params["latest"] = latest
         return self._request("GET", endpoint, params=params).get("messages", [])
 
     def room_history(
         self, room_id: str, tipo: str, count: int = 50, oldest: str | None = None
     ) -> list:
         return parse_history_messages(self._history_page(room_id, tipo, count, oldest))
+
+    def history_before(self, room_id: str, tipo: str, count: int, latest: str | None) -> list:
+        """Página cruda (más recientes primero) de mensajes anteriores a `latest`; sin
+        `latest`, la última página. Sirve de cursor para la API local."""
+        return self._history_page(room_id, tipo, count, None, latest=latest)
 
     def room_history_since(self, room_id: str, tipo: str, oldest: str | None) -> list:
         """Todos los mensajes posteriores a `oldest`, paginando -una ráfaga de más de
@@ -225,5 +258,10 @@ class RestClient:
             raise ValueError(f"Estado de presencia desconocido: {status}")
         self._request("POST", "users.setStatus", body={"status": status})
 
-    def send_message(self, room_id: str, text: str) -> None:
-        self._request("POST", "chat.postMessage", body={"roomId": room_id, "text": text})
+    def send_message(self, room_id: str, text: str) -> dict:
+        """Envía el mensaje y devuelve el id y la fecha que le asignó el servidor."""
+        response = self._request(
+            "POST", "chat.postMessage", body={"roomId": room_id, "text": text}
+        )
+        message = response["message"]
+        return {"id": message["_id"], "ts": message["ts"]}
