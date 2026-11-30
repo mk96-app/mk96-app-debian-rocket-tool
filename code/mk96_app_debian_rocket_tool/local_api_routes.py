@@ -45,7 +45,8 @@ ROOM_ID_PARAM = "{roomId}"
 PERMISSION_READ = "READ"
 PERMISSION_POST = "POST"
 DECISION_ALLOWED = "ALLOWED"
-REFUSED_DECISIONS = ("DENIED", "TIMEOUT")
+DECISION_DENIED = "DENIED"
+REFUSED_DECISIONS = (DECISION_DENIED, "TIMEOUT")
 CODE_NO_ROOMS = "NO_ROOMS"
 SERVER_REJECTED_STATUS = 400
 
@@ -97,8 +98,21 @@ class RoomUnavailable(Exception):
     """The room's server is not connected or Rocket.Chat rejected the credentials."""
 
 
+@dataclass(frozen=True, slots=True)
+class HistoryPage:
+    """Parsed messages (newest first) and the raw cursor for the next page.
+
+    `next_latest` is the `ts` of the oldest RAW message when the raw Rocket.Chat page was
+    full, else None. It is computed before system messages are dropped, so a page shortened
+    by them still continues.
+    """
+
+    items: list[dict]
+    next_latest: str | None
+
+
 class RoomService(Protocol):
-    def history(self, exposure: dict, count: int, latest: str | None) -> list[dict]: ...
+    def history(self, exposure: dict, count: int, latest: str | None) -> HistoryPage: ...
 
     def post(self, exposure: dict, text: str) -> dict: ...
 
@@ -186,6 +200,10 @@ def _parse_object(body: bytes) -> dict:
     if not isinstance(data, dict):
         raise _Problem(400, "The body must be a JSON object.")
     return data
+
+
+def _has_effective_grant(grants: dict[str, Grant], exposures: list[dict]) -> bool:
+    return any(effective_grant(grants.get(e["id"]), e) is not None for e in exposures)
 
 
 def _permissions(grant: Grant) -> list[str]:
@@ -395,14 +413,16 @@ class LocalApiRoutes:
             decision, grants = self._request_approval(
                 client_name, list(request.process_chain), exposures
             )
-            approved = decision == DECISION_ALLOWED
+            if decision not in (DECISION_ALLOWED, *REFUSED_DECISIONS):
+                raise ValueError(f"unknown approval decision {decision!r}")
+            approved = decision == DECISION_ALLOWED and _has_effective_grant(grants, exposures)
         finally:
             self._login_guard.finish(approved)
-        if decision in REFUSED_DECISIONS:
-            logger.info("Local API login for %s refused: %s", client_name, decision)
-            raise _Problem(403, "The owner did not approve the session.", code=decision)
         if not approved:
-            raise ValueError(f"unknown approval decision {decision!r}")
+            # An approval that grants nothing usable counts as a denial.
+            refusal = DECISION_DENIED if decision == DECISION_ALLOWED else decision
+            logger.info("Local API login for %s refused: %s", client_name, refusal)
+            raise _Problem(403, "The owner did not approve the session.", code=refusal)
         ttl = timedelta(hours=settings["ttl_horas"])
         session, token = self._sessions.create(client_name, request.process_chain, grants, ttl)
         logger.info("Local API session %s created for %s", session.session_id, client_name)
@@ -443,15 +463,13 @@ class LocalApiRoutes:
         exposure = self._granted_room(session, room_id, PERMISSION_READ)
         page_size, latest = self._page_query(request)
         try:
-            items = self._rooms.history(exposure, page_size, latest)
+            page = self._rooms.history(exposure, page_size, latest)
         except RoomUnavailable as err:
             raise _Problem(503, "The room's server is not available.") from err
         except RestApiError as err:
             raise _Problem(502, "Rocket.Chat returned an error.") from err
-        for item in items:
-            item["viaApi"] = is_api_message(item["text"] or "")
-        is_full_page = len(items) == page_size
-        next_token = encode_page_token(items[-1]["ts"]) if items and is_full_page else None
+        items = [{**item, "viaApi": is_api_message(item["text"] or "")} for item in page.items]
+        next_token = None if page.next_latest is None else encode_page_token(page.next_latest)
         return _json(200, {"items": items, "nextPageToken": next_token})
 
     def _page_query(self, request: ApiRequest) -> tuple[int, str | None]:

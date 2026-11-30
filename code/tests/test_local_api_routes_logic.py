@@ -7,6 +7,7 @@ from mk96_app_debian_rocket_tool.local_api_routes import (
     MAX_BODY_BYTES,
     ROUTES,
     ApiRequest,
+    HistoryPage,
     LocalApiRoutes,
     RoomUnavailable,
     decode_page_token,
@@ -43,12 +44,16 @@ class FakeRooms:
         self.posted: list[tuple[str, str]] = []
         self.history_calls: list[tuple[str, int, str | None]] = []
         self.error: Exception | None = None
+        # Raw cursor when the raw Rocket.Chat page was full but system messages were dropped.
+        self.raw_next_latest: str | None = None
 
     def history(self, exposure, count, latest):
         if self.error:
             raise self.error
         self.history_calls.append((exposure["id"], count, latest))
-        return self.messages[:count]
+        items = self.messages[:count]
+        next_latest = items[-1]["ts"] if len(items) == count else self.raw_next_latest
+        return HistoryPage(items=items, next_latest=next_latest)
 
     def post(self, exposure, text):
         if self.error:
@@ -80,6 +85,7 @@ class Env:
         }
         self.rooms = FakeRooms()
         self.login_guard = LoginGuard(clock=self.clock)
+        self.sessions = SessionStore(clock=self.clock)
         self.approval_calls: list[tuple] = []
         self.approval = approval or (
             lambda name, chain, exps: (
@@ -88,7 +94,7 @@ class Env:
             )
         )
         self.routes = LocalApiRoutes(
-            sessions=SessionStore(clock=self.clock),
+            sessions=self.sessions,
             login_guard=self.login_guard,
             post_limiter=PostRateLimiter(clock=self.clock),
             get_settings=lambda: self.settings,
@@ -195,6 +201,25 @@ def test_login_without_exposed_rooms_403_NO_ROOMS_and_guard_free():
     assert env.approval_calls == []
     env.settings["salas"] = [_exposure("r1")]
     assert env.call("POST", "/v1/sessions", {"clientName": "x"}).status == 201
+
+
+@pytest.mark.parametrize(
+    "grants",
+    [
+        {},
+        {"r1": Grant("r1", False, False)},
+        {"r3": Grant("r3", True, True)},  # not exposed in config
+    ],
+)
+def test_login_allowed_without_effective_grants_403_DENIED(grants):
+    env = Env(approval=lambda *_: ("ALLOWED", grants))
+    _assert_problem(env.call("POST", "/v1/sessions", {"clientName": "x"}), 403, "DENIED")
+    assert env.sessions.active() == []
+    # Counted as a refusal: two more refusals lock logins.
+    env.approval = lambda *_: ("DENIED", {})
+    for _ in range(2):
+        env.call("POST", "/v1/sessions", {"clientName": "x"})
+    _assert_problem(env.call("POST", "/v1/sessions", {"clientName": "x"}), 429)
 
 
 def test_login_api_off_503():
@@ -338,6 +363,24 @@ def test_history_paginates_with_page_token():
     )
     assert env.rooms.history_calls[-1] == ("r1", 10, items[-1]["ts"])
     assert response.body["nextPageToken"] is None
+
+
+def test_history_page_short_after_system_messages_still_has_next_token():
+    env = Env()
+    token = env.login()
+    env.rooms.messages = [_message(1), _message(2)]
+    env.rooms.raw_next_latest = "2026-11-30T10:00:00.000Z"
+    response = env.call("GET", "/v1/rooms/r1/messages?pageSize=5", token=token)
+    assert len(response.body["items"]) == 2
+    assert decode_page_token(response.body["nextPageToken"]) == "2026-11-30T10:00:00.000Z"
+
+
+def test_history_does_not_mutate_service_items():
+    env = Env()
+    token = env.login()
+    env.rooms.messages = [_message(1)]
+    env.call("GET", "/v1/rooms/r1/messages", token=token)
+    assert "viaApi" not in env.rooms.messages[0]
 
 
 def test_history_default_page_size_100():
