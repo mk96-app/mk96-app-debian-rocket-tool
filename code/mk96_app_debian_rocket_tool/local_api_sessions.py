@@ -1,0 +1,207 @@
+"""Sessions, grants and limits for the local API. Pure logic, no I/O or GTK.
+
+Used from several HTTP request threads, so the stateful classes guard their data with a
+lock. Only the SHA-256 of a session token is kept; the plain token is returned once.
+"""
+
+import hashlib
+import hmac
+import logging
+import math
+import re
+import secrets
+import threading
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+logger = logging.getLogger(__name__)
+
+LOGIN_PENDING = "PENDING"
+LOGIN_LOCKED = "LOCKED"
+LOGIN_MAX_DENIALS = 3
+LOGIN_DENIAL_WINDOW_S = 600
+LOGIN_LOCK_S = 600
+POST_LIMIT_PER_WINDOW = 120
+POST_WINDOW_S = 60
+TOKEN_BYTES = 32
+CLIENT_NAME_RE = re.compile(r"[A-Za-z0-9 ._-]{1,32}")
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class Grant:
+    room_id: str  # exposure id
+    read: bool
+    post: bool
+
+
+@dataclass(slots=True)
+class Session:
+    session_id: str
+    client_name: str
+    process_chain: list[str]
+    token_hash: str
+    expires_at: datetime
+    grants: dict[str, Grant]
+
+
+class SessionStore:
+    def __init__(
+        self,
+        clock: Callable[[], datetime] = utc_now,
+        token_factory: Callable[[], str] = lambda: secrets.token_urlsafe(TOKEN_BYTES),
+    ) -> None:
+        self._clock = clock
+        self._token_factory = token_factory
+        self._lock = threading.Lock()
+        self._sessions: dict[str, Session] = {}
+
+    def create(
+        self,
+        client_name: str,
+        process_chain: list[str],
+        grants: dict[str, Grant],
+        ttl: timedelta,
+    ) -> tuple[Session, str]:
+        token = self._token_factory()
+        session = Session(
+            session_id=secrets.token_hex(8),
+            client_name=client_name,
+            process_chain=list(process_chain),
+            token_hash=_hash_token(token),
+            expires_at=self._clock() + ttl,
+            grants=dict(grants),
+        )
+        with self._lock:
+            self._sessions[session.session_id] = session
+        return session, token
+
+    def authenticate(self, token: str) -> Session | None:
+        candidate = _hash_token(token)
+        now = self._clock()
+        with self._lock:
+            found = None
+            for session in list(self._sessions.values()):
+                if hmac.compare_digest(session.token_hash, candidate):
+                    found = session
+            if found is None:
+                return None
+            if found.expires_at <= now:
+                del self._sessions[found.session_id]
+                return None
+            return found
+
+    def revoke(self, session_id: str) -> bool:
+        with self._lock:
+            return self._sessions.pop(session_id, None) is not None
+
+    def revoke_all(self) -> None:
+        with self._lock:
+            self._sessions.clear()
+
+    def prune_expired(self) -> bool:
+        now = self._clock()
+        with self._lock:
+            expired = [sid for sid, s in self._sessions.items() if s.expires_at <= now]
+            for sid in expired:
+                del self._sessions[sid]
+        return bool(expired)
+
+    def active(self) -> list[Session]:
+        with self._lock:
+            return list(self._sessions.values())
+
+
+def effective_grant(grant: Grant | None, exposure: dict | None) -> Grant | None:
+    """Intersect a session grant with the current config exposure."""
+    if grant is None or exposure is None:
+        return None
+    read = grant.read and bool(exposure.get("leer"))
+    post = grant.post and bool(exposure.get("publicar"))
+    if not (read or post):
+        return None
+    return Grant(grant.room_id, read, post)
+
+
+class LoginGuard:
+    """Allows one pending login at a time and locks after repeated denials."""
+
+    def __init__(self, clock: Callable[[], datetime] = utc_now) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._pending = False
+        self._denials: list[datetime] = []
+        self._locked_until: datetime | None = None
+
+    def try_begin(self) -> tuple[str | None, int]:
+        now = self._clock()
+        with self._lock:
+            if self._locked_until is not None:
+                if now < self._locked_until:
+                    retry = math.ceil((self._locked_until - now).total_seconds())
+                    return LOGIN_LOCKED, retry
+                self._locked_until = None
+            if self._pending:
+                return LOGIN_PENDING, 0
+            self._pending = True
+            return None, 0
+
+    def finish(self, approved: bool) -> None:
+        now = self._clock()
+        with self._lock:
+            self._pending = False
+            if approved:
+                self._denials.clear()
+                return
+            window = timedelta(seconds=LOGIN_DENIAL_WINDOW_S)
+            self._denials = [t for t in self._denials if now - t < window]
+            self._denials.append(now)
+            if len(self._denials) >= LOGIN_MAX_DENIALS:
+                self._locked_until = now + timedelta(seconds=LOGIN_LOCK_S)
+                self._denials.clear()
+                logger.warning("Local API logins locked for %d s", LOGIN_LOCK_S)
+
+
+class PostRateLimiter:
+    """Sliding-window limit of posts per session."""
+
+    def __init__(
+        self,
+        clock: Callable[[], datetime] = utc_now,
+        limit: int = POST_LIMIT_PER_WINDOW,
+        window_s: int = POST_WINDOW_S,
+    ) -> None:
+        self._clock = clock
+        self._limit = limit
+        self._window = timedelta(seconds=window_s)
+        self._lock = threading.Lock()
+        self._posts: dict[str, deque[datetime]] = {}
+
+    def check(self, session_id: str) -> int | None:
+        """None if the post is allowed (and counted), else seconds to wait."""
+        now = self._clock()
+        with self._lock:
+            posts = self._posts.setdefault(session_id, deque())
+            while posts and now - posts[0] >= self._window:
+                posts.popleft()
+            if len(posts) >= self._limit:
+                wait = (posts[0] + self._window - now).total_seconds()
+                return max(1, math.ceil(wait))
+            posts.append(now)
+            return None
+
+
+def sanitize_client_name(name: object) -> str | None:
+    if not isinstance(name, str):
+        return None
+    trimmed = name.strip()
+    return trimmed if CLIENT_NAME_RE.fullmatch(trimmed) else None
