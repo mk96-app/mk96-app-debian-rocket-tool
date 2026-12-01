@@ -346,27 +346,32 @@ def test_send_message_returns_id_and_ts(monkeypatch):
     assert client.send_message("room1", "hola") == {"id": "m1", "ts": "2026-11-30T10:00:00.000Z"}
 
 
+LATEST = "2026-11-30T10:00:00.000Z"
+
+
 @pytest.mark.parametrize(
-    "tipo,endpoint", [("c", "channels.history"), ("p", "groups.history"), ("d", "im.history")]
+    "tipo,endpoint,count,latest,response,expected,params",
+    [
+        ("c", "channels.history", 50, LATEST, {"messages": [{"_id": "m1"}]}, [{"_id": "m1"}],
+         {"roomId": "room1", "count": 50, "latest": LATEST}),
+        ("p", "groups.history", 50, LATEST, {"messages": [{"_id": "m1"}]}, [{"_id": "m1"}],
+         {"roomId": "room1", "count": 50, "latest": LATEST}),
+        ("d", "im.history", 50, LATEST, {"messages": [{"_id": "m1"}]}, [{"_id": "m1"}],
+         {"roomId": "room1", "count": 50, "latest": LATEST}),
+        ("c", "channels.history", 20, None, {}, [], {"roomId": "room1", "count": 20}),
+    ],
+    ids=["channel", "group", "im", "without_latest_omits_param"],
 )
-def test_history_before_passes_latest_to_endpoint_by_room_type(monkeypatch, tipo, endpoint):
+def test_history_before_by_room_type_and_optional_latest(
+    monkeypatch, tipo, endpoint, count, latest, response, expected, params
+):
     client = RestClient("https://chat.example.com", "uid", "tok")
     calls = []
 
     def fake_request(method, path, params=None, body=None):
         calls.append((path, params))
-        return {"messages": [{"_id": "m1"}]}
+        return response
 
     monkeypatch.setattr(client, "_request", fake_request)
-    assert client.history_before("room1", tipo, 50, "2026-11-30T10:00:00.000Z") == [{"_id": "m1"}]
-    assert calls == [(endpoint, {"roomId": "room1", "count": 50, "latest": "2026-11-30T10:00:00.000Z"})]
-
-
-def test_history_before_without_latest_omits_param(monkeypatch):
-    client = RestClient("https://chat.example.com", "uid", "tok")
-    calls = []
-    monkeypatch.setattr(
-        client, "_request", lambda method, path, params=None, body=None: calls.append(params) or {}
-    )
-    assert client.history_before("room1", "c", 20, None) == []
-    assert calls == [{"roomId": "room1", "count": 20}]
+    assert client.history_before("room1", tipo, count, latest) == expected
+    assert calls == [(endpoint, params)]

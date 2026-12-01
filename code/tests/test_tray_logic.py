@@ -1,3 +1,4 @@
+import pytest
 from mk96_app_debian_rocket_tool.tray import MAX_RECENT_ITEMS, add_to_recent, remove_from_recent
 from mk96_app_debian_rocket_tool.tray import add_pending_meeting, remove_pending_meeting
 
@@ -148,14 +149,16 @@ def test_tray_api_submenu_hidden_when_api_off():
     assert build_api_menu_rows([("s1", "cli · curl · caduca 18:40")], visible=False) == []
 
 
-def test_build_api_menu_rows_visible_lists_sessions_then_revoke_all():
-    rows = [("s1", "uno · curl · caduca 18:40"), ("s2", "dos · python3 · caduca 19:00")]
-    assert build_api_menu_rows(rows, visible=True) == [
-        "uno · curl · caduca 18:40",
-        "dos · python3 · caduca 19:00",
-        REVOKE_ALL_LABEL,
-    ]
-
-
-def test_build_api_menu_rows_visible_without_sessions_keeps_revoke_all():
-    assert build_api_menu_rows([], visible=True) == [REVOKE_ALL_LABEL]
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        (
+            [("s1", "uno · curl · caduca 18:40"), ("s2", "dos · python3 · caduca 19:00")],
+            ["uno · curl · caduca 18:40", "dos · python3 · caduca 19:00", REVOKE_ALL_LABEL],
+        ),
+        ([], [REVOKE_ALL_LABEL]),
+    ],
+    ids=["with_sessions_lists_then_revoke_all", "without_sessions_keeps_revoke_all"],
+)
+def test_build_api_menu_rows_visible(rows, expected):
+    assert build_api_menu_rows(rows, visible=True) == expected

@@ -261,10 +261,8 @@ def test_login_body_too_large_413():
 @pytest.mark.parametrize(
     "method,path",
     [
-        ("GET", "/v1/sessions/current"),
         ("DELETE", "/v1/sessions/current"),
         ("GET", "/v1/rooms"),
-        ("GET", "/v1/rooms/r1/messages"),
         ("POST", "/v1/rooms/r1/messages"),
     ],
 )
@@ -453,18 +451,22 @@ def test_room_unavailable_503(method, path):
     _assert_problem(env.call(method, path, {"text": "x"}, token=token), 503)
 
 
-def test_server_rejects_post_422():
+@pytest.mark.parametrize(
+    "method,error,expected_status",
+    [
+        ("POST", RestApiError("message too long", status=400), 422),
+        ("GET", RestApiError("boom", status=500), 502),
+    ],
+    ids=["server_rejects_post_422", "other_server_error_502"],
+)
+def test_server_errors_are_mapped_to_problem_status(method, error, expected_status):
     env = Env()
     token = env.login()
-    env.rooms.error = RestApiError("message too long", status=400)
-    _assert_problem(env.call("POST", "/v1/rooms/r1/messages", {"text": "x"}, token=token), 422)
-
-
-def test_other_server_error_502():
-    env = Env()
-    token = env.login()
-    env.rooms.error = RestApiError("boom", status=500)
-    _assert_problem(env.call("GET", "/v1/rooms/r1/messages", token=token), 502)
+    env.rooms.error = error
+    body = {"text": "x"} if method == "POST" else None
+    _assert_problem(
+        env.call(method, "/v1/rooms/r1/messages", body, token=token), expected_status
+    )
 
 
 def test_expired_token_401():

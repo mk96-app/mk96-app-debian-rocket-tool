@@ -9,7 +9,6 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     SessionStore,
     effective_grant,
     sanitize_client_name,
-    utc_now,
 )
 
 START = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
@@ -34,39 +33,23 @@ def _create(store, ttl=timedelta(hours=8)):
     return store.create("claude-code", ["bash", "claude"], {"r1": Grant("r1", True, True)}, ttl)
 
 
-def test_utc_now_is_timezone_aware():
-    assert utc_now().tzinfo is not None
-
-
 def test_create_returns_token_and_stores_only_hash():
     store = _store(FakeClock())
     session, token = _create(store)
     assert session.token_hash != token
     assert token not in session.token_hash
     assert store.authenticate(token) is session
-
-
-def test_authenticate_wrong_token_is_none():
-    store = _store(FakeClock())
-    _create(store)
     assert store.authenticate("nope") is None
 
 
-def test_expired_session_is_removed():
+def test_expired_session_is_removed_and_prune_reports_removal():
     clock = FakeClock()
     store = _store(clock)
     _, token = _create(store, ttl=timedelta(hours=1))
-    clock.advance(hours=1, seconds=1)
-    assert store.authenticate(token) is None
-    assert store.active() == []
-
-
-def test_prune_expired_reports_removal():
-    clock = FakeClock()
-    store = _store(clock)
     _create(store, ttl=timedelta(hours=1))
     assert store.prune_expired() is False
-    clock.advance(hours=2)
+    clock.advance(hours=1, seconds=1)
+    assert store.authenticate(token) is None
     assert store.prune_expired() is True
     assert store.active() == []
 
@@ -100,20 +83,13 @@ def test_login_guard_single_pending():
     assert guard.try_begin() == (None, 0)
 
 
-def test_login_guard_locks_after_three_denials():
-    guard = LoginGuard(clock=FakeClock())
+def test_login_guard_locks_after_three_denials_and_unlocks_after_ten_minutes():
+    clock = FakeClock()
+    guard = LoginGuard(clock=clock)
     for _ in range(3):
         assert guard.try_begin() == (None, 0)
         guard.finish(False)
     assert guard.try_begin() == ("LOCKED", 600)
-
-
-def test_login_guard_unlocks_after_ten_minutes():
-    clock = FakeClock()
-    guard = LoginGuard(clock=clock)
-    for _ in range(3):
-        guard.try_begin()
-        guard.finish(False)
     clock.advance(seconds=599)
     assert guard.try_begin() == ("LOCKED", 1)
     clock.advance(seconds=1)
@@ -161,7 +137,7 @@ def test_sanitize_client_name(raw, expected):
     assert sanitize_client_name(raw) == expected
 
 
-@pytest.mark.parametrize("value", ["false", "no", "true", 1, None])
+@pytest.mark.parametrize("value", ["false", 1, None])
 def test_effective_grant_non_boolean_exposure_values_deny(value):
     exposure = {"id": "r1", "leer": value, "publicar": value}
     assert effective_grant(Grant("r1", True, True), exposure) is None

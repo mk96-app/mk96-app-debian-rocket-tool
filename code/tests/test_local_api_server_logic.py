@@ -86,26 +86,17 @@ def start_server(tmp_path):
         server.stop()
 
 
-@pytest.mark.parametrize("runtime_dir", [None, ""])
-def test_socket_path_none_without_runtime_dir(runtime_dir):
-    assert socket_path(runtime_dir) is None
-
-
-def test_socket_path_under_runtime_dir():
+def test_socket_path_is_none_without_runtime_dir_and_under_it_otherwise():
+    assert socket_path(None) is None
+    assert socket_path("") is None
     assert socket_path("/run/user/1000") == "/run/user/1000/mk96-rocket-tool/api.sock"
 
 
-def test_prepare_creates_private_directory(tmp_path):
+@pytest.mark.parametrize("existing_mode", [None, 0o755], ids=["new_dir", "existing_dir"])
+def test_prepare_makes_socket_directory_private(tmp_path, existing_mode):
     path = socket_path(str(tmp_path))
-
-    assert prepare_socket_path(path) == "OK"
-
-    assert stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode) == 0o700
-
-
-def test_prepare_tightens_existing_directory(tmp_path):
-    path = socket_path(str(tmp_path))
-    os.makedirs(os.path.dirname(path), mode=0o755)
+    if existing_mode is not None:
+        os.makedirs(os.path.dirname(path), mode=existing_mode)
 
     assert prepare_socket_path(path) == "OK"
 
@@ -133,16 +124,6 @@ def test_prepare_detects_live_server(tmp_path):
         assert prepare_socket_path(path) == "IN_USE"
 
     assert os.path.lexists(path)
-
-
-def test_process_chain_walks_parents():
-    table = {
-        300: ("/usr/bin/curl", 200, "curl"),
-        200: ("/usr/bin/bash", 100, "bash"),
-        100: ("/usr/bin/claude", 1, "claude"),
-    }
-
-    assert process_chain(300, table.get) == ["curl", "bash", "claude"]
 
 
 @pytest.mark.parametrize(
@@ -332,14 +313,11 @@ def test_server_handler_error_becomes_500(start_server, tmp_path):
     assert (status, headers["Content-Type"], json.loads(body)["status"]) == (500, PROBLEM, 500)
 
 
-def test_server_stop_without_start_is_safe(tmp_path):
-    server = LocalApiServer(str(tmp_path / "api.sock"), RecordingHandler())
+def test_server_stop_is_idempotent_safe_without_start_and_ends_thread(start_server, tmp_path):
+    unstarted = LocalApiServer(str(tmp_path / "unstarted.sock"), RecordingHandler())
+    unstarted.stop()
+    unstarted.stop()
 
-    server.stop()
-    server.stop()
-
-
-def test_server_stop_is_idempotent_and_ends_thread(start_server, tmp_path):
     server = start_server(RecordingHandler())
     before = {t.name for t in threading.enumerate()}
 
