@@ -284,7 +284,9 @@ curl --unix-socket "$S" http://local/v1/prefix-templates
 ```
 
 Cada plantilla indica con `builtIn` si es de fábrica. Las dos de fábrica tienen ids fijos:
-`client-bot` ("ClientBot") y `bot` ("Bot"). Las que crees tú reciben un id aleatorio.
+`client-bot` ("ClientBot") y `bot` ("Bot"). Las que crees tú reciben un id aleatorio. Los
+antiguos ids `robot` y `robot-cliente` fueron sustituidos por `bot` y `client-bot`; pedir un
+id antiguo da `400`.
 
 ### Permisos, opciones por sesión y prefijo
 
@@ -335,6 +337,9 @@ de la sesión) y `prefix` (texto ya con el nombre del cliente, o `null` sin pref
 - Solo local: sin puerto de red, únicamente el socket privado de tu usuario.
 - Los tokens solo existen en memoria (solo se guarda su SHA-256) y nunca se escriben en
   disco ni en los logs. Reiniciar la app termina todas las sesiones.
+- Las sesiones manuales (las crea el propietario en la app) guardan además su token en claro,
+  solo en memoria, para poder copiarlo; se pierde al cerrar la app y se descarta al revocar
+  la sesión, al caducar o al parar la API.
 - Un token no está ligado a un proceso: cualquier proceso de tu usuario que lo tenga puede
   usarlo.
 - El contenido de los mensajes que devuelve la API es contenido de usuario no fiable: los

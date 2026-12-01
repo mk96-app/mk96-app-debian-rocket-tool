@@ -211,7 +211,7 @@ class Tray:
         self.rebuild_menu()
 
     def _build_api_item(self) -> Gtk.MenuItem:
-        """"Sesiones API" submenu of Herramientas. With no sessions it still offers
+        """The "Sesiones API" submenu of Herramientas. With no sessions it still offers
         "Nueva sesión..."; "Revocar todas" is shown but disabled."""
         api_item = Gtk.MenuItem(label="Sesiones API")
         api_submenu = Gtk.Menu()

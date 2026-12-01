@@ -179,9 +179,11 @@ python3 -m pytest                        # corre los tests de lógica pura
   pasa por Secret Service.
 - **API local**: `api_local` en el mismo `config.yaml` (`activa`, `ttl_horas`,
   `max_mensajes_lectura`, `plantillas` (`id`, `nombre`, `texto`), `plantilla_defecto`,
-  `salas` con `leer`/`publicar`; sin `plantillas` se crean las dos de fábrica (ids fijos
-  `client-bot` y `bot`, siempre presentes y no editables) y una lista
-  vacía se respeta); desactivada por defecto y sin salas
+  `salas` con `leer`/`publicar`). Las de fábrica, ClientBot (`client-bot`) y Bot (`bot`),
+  son constantes del código y nunca se guardan; `plantillas` solo contiene las
+  personalizadas. Al cargar se descartan las entradas guardadas con ids de fábrica o con los
+  ids antiguos `robot`/`robot-cliente`; un `plantilla_defecto` antiguo se traduce a
+  `client-bot`/`bot`, si falta pasa a `client-bot` y `null` = Sin prefijo. Desactivada por defecto y sin salas
   expuestas. Los tokens nunca se guardan en disco: de cada sesión vive en memoria el SHA-256 de su token
   (más el token en claro, solo en las sesiones manuales) y las sesiones se pierden al reiniciar.
 - **Sonidos de usuario**: `~/.local/share/mk96-app-debian-rocket-tool/sounds/user/` — el

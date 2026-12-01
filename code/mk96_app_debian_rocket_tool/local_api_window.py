@@ -415,7 +415,11 @@ class LocalApiWindow(Gtk.Box):
         for index, (template_id, name, text, is_default, editable) in enumerate(
             template_rows(self._config["api_local"]), start=1
         ):
-            grid.attach(Gtk.Label(label=name, xalign=0), 0, index, 1, 1)
+            name_label = Gtk.Label(label=name, xalign=0)
+            name_label.set_ellipsize(Pango.EllipsizeMode.END)
+            name_label.set_max_width_chars(20)
+            name_label.set_tooltip_text(name)
+            grid.attach(name_label, 0, index, 1, 1)
             text_label = Gtk.Label(label=text, xalign=0, hexpand=True)
             text_label.set_ellipsize(Pango.EllipsizeMode.END)
             text_label.set_max_width_chars(30)

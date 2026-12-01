@@ -215,6 +215,7 @@ def test_revoked_or_expired_manual_session_drops_token():
     d, _ = _create_kept(store, True)
     store.revoke(a.session_id)
     assert store.token_for(a.session_id) is None
+    assert a.session_id not in store._kept_tokens
     clock.advance(hours=2)
     assert store.authenticate(token_c) is None  # expired on authenticate
     assert store.token_for(c.session_id) is None
@@ -222,10 +223,12 @@ def test_revoked_or_expired_manual_session_drops_token():
     clock.advance(hours=7)
     assert store.prune_expired() is True
     assert store.token_for(b.session_id) is None
+    assert b.session_id not in store._kept_tokens
     e, _ = _create_kept(store, True)
     store.revoke_all()
     assert store.token_for(e.session_id) is None
     assert store.token_for(d.session_id) is None
+    assert store._kept_tokens == {}
 
 
 def test_token_for_never_hands_out_token_of_expired_session():

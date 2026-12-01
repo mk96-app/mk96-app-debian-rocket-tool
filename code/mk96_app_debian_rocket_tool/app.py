@@ -809,7 +809,7 @@ class Application:
         when the API is not running."""
         sessions = self._api_sessions
         if sessions is None:
-            raise RuntimeError("La API local no está en marcha.")
+            raise RuntimeError(API_STATUS_NOT_RUNNING)
         session, token = sessions.create(
             client_name, [], MANUAL_PROGRAM, None, 0, grants, options, keep_token=True
         )
