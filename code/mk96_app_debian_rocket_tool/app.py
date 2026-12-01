@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk
+from gi.repository import Gdk, GLib, Gtk
 
 from mk96_app_debian_rocket_tool import config as config_module
 from mk96_app_debian_rocket_tool import gtk_helpers, secret_store
@@ -49,6 +49,7 @@ from mk96_app_debian_rocket_tool.local_api_server import (
 )
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     Grant,
+    MANUAL_PROGRAM,
     LoginGuard,
     PostRateLimiter,
     SessionOptions,
@@ -56,6 +57,7 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     utc_now,
 )
 from mk96_app_debian_rocket_tool.local_api_window import describe_session, describe_session_short
+from mk96_app_debian_rocket_tool.manual_session_dialog import NewSessionDialog
 from mk96_app_debian_rocket_tool.meeting_scheduler import MeetingScheduler
 from mk96_app_debian_rocket_tool.notifier import notify_meeting_reminder, notify_special_message
 from mk96_app_debian_rocket_tool.poller import Poller
@@ -89,8 +91,13 @@ APPROVAL_WAIT_S = 65
 SESSIONS_PATH = "/v1/sessions"
 SESSION_WRITE_METHODS = ("POST", "DELETE")
 API_STATUS_NO_RUNTIME_DIR = "No se puede iniciar: falta XDG_RUNTIME_DIR."
+API_STATUS_NOT_RUNNING = "La API local no está en marcha."
 API_STATUS_IN_USE = "No se puede iniciar: otra instancia de la aplicación ya usa el socket."
 API_STATUS_SOCKET_ERROR = "No se puede iniciar el socket: {}"
+
+
+def _get_clipboard() -> Gtk.Clipboard:
+    return Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
 
 
 def changes_sessions(request: ApiRequest) -> bool:
@@ -195,6 +202,7 @@ class Application:
         self._api_server: LocalApiServer | None = None
         # Fresh store per start, so a login approved while stopping cannot survive.
         self._api_sessions: SessionStore | None = None
+        self._new_session_dialog: NewSessionDialog | None = None
         self._api_status: str | None = None  # error shown in the tab, None when fine
         self._api_rows: list[tuple[str, tuple[str, str], bool]] = []
         self._pending_approval: PendingApproval | None = None
@@ -589,6 +597,8 @@ class Application:
             api_callbacks = {
                 "on_config_changed": self._on_config_changed,
                 "on_revoke": self._revoke_api_session,
+                "on_new_session": self._open_new_session_dialog,
+                "on_copy_token": self._copy_session_token,
             }
             self._settings_window = SettingsWindow(
                 self._config,
@@ -778,8 +788,8 @@ class Application:
             tray_rows,
             self._revoke_api_session,
             self._revoke_all_api_sessions,
-            self._copy_api_token,
-            self._new_api_session,
+            self._copy_session_token,
+            self._open_new_session_dialog,
             visible=self._api_server is not None,
         )
         if rows == self._api_rows:
@@ -788,13 +798,64 @@ class Application:
         if self._settings_window is not None:
             self._settings_window.set_api_sessions(rows)
 
-    def _copy_api_token(self, session_id: str) -> None:
-        # Placeholder until Task 6 wires the real handler (copy a manual session's token).
-        log.debug("Copy token requested for API session %s (not wired yet)", session_id)
+    def _create_manual_session(
+        self, client_name: str, grants: dict[str, Grant], options: SessionOptions
+    ) -> str:
+        """Main thread: creates a session by hand, keeps its token in memory so it can be
+        copied later, and returns the token. Raises RuntimeError (never with the token)
+        when the API is not running."""
+        sessions = self._api_sessions
+        if sessions is None:
+            raise RuntimeError("La API local no está en marcha.")
+        session, token = sessions.create(
+            client_name, [], MANUAL_PROGRAM, None, 0, grants, options, keep_token=True
+        )
+        log.info("Local API session %s created by the owner", session.session_id)
+        self._refresh_api_sessions()
+        return token
 
-    def _new_api_session(self) -> None:
-        # Placeholder until Task 6 wires the real handler (manual-session dialog).
-        log.debug("New API session requested (not wired yet)")
+    def _copy_session_token(self, session_id: str) -> None:
+        """Main thread: puts the token of a manual session on the clipboard. Does nothing
+        for any other session or one that is gone."""
+        sessions = self._api_sessions
+        token = sessions.token_for(session_id) if sessions is not None else None
+        if token is None:
+            return
+        clipboard = _get_clipboard()
+        clipboard.set_text(token, -1)
+        clipboard.store()
+        log.info("Token of local API session %s copied to the clipboard", session_id)
+
+    def _open_new_session_dialog(self) -> None:
+        """Main thread (tab button or tray item). Without a running API nothing is created:
+        the reason goes to the tab status and to a desktop notification."""
+        if self._api_sessions is None or self._api_server is None:
+            reason = self._api_status or API_STATUS_NOT_RUNNING
+            self._set_api_status(reason)
+            notify_error("No se puede crear la sesión", reason)
+            return
+        if self._new_session_dialog is not None:
+            self._new_session_dialog.present()
+            return
+        api = self._api_settings()
+        exposures = [e for e in api["salas"] if e["leer"] is True or e["publicar"] is True]
+        if not exposures:
+            notify_error("No se puede crear la sesión", "No hay salas expuestas en la API local.")
+            return
+        dialog = NewSessionDialog(
+            self._settings_window,
+            exposures,
+            config_module.all_templates(api),
+            api.get("plantilla_defecto"),
+            api.get("ttl_horas"),
+            api.get("max_mensajes_lectura"),
+            self._create_manual_session,
+        )
+        dialog.connect("destroy", self._on_new_session_dialog_closed)
+        self._new_session_dialog = dialog
+
+    def _on_new_session_dialog_closed(self, _widget) -> None:
+        self._new_session_dialog = None
 
     def _revoke_api_session(self, session_id: str) -> None:
         if self._api_sessions is not None and self._api_sessions.revoke(session_id):

@@ -186,12 +186,26 @@ que la eliges.
 2. Activa la API y elige los valores **por defecto** de la duración de las sesiones (1, 4, 8
    o 24 h; por defecto 8 h) y del máximo de mensajes por lectura (100, 500 o 1000; por
    defecto 500). Cada sesión puede cambiarlos en la ventana de aprobación.
-3. Define las **plantillas de prefijo** (ver más abajo) y cuál es la plantilla por defecto.
+3. Define las **plantillas de prefijo** (tabla con un botón de opción para la plantilla por
+   defecto; ver más abajo).
 4. Añade las salas que quieres exponer (por servidor) y marca **Leer** y/o **Publicar** en
    cada una. Una sala sin ningún permiso no se ofrece a nadie.
 
-La pestaña también lista las sesiones activas y permite revocarlas; el menú de la bandeja
-tiene un submenú **API local** con las mismas sesiones y "Revocar todas".
+La pestaña también lista las sesiones activas y permite revocarlas; en el menú de la bandeja,
+**Herramientas ▸ Sesiones API** muestra las mismas sesiones, "Nueva sesión..." y "Revocar todas".
+
+#### Sesiones manuales y copiar el token
+
+Además de las sesiones que aprueba un programa al conectarse, puedes crear una **a mano** para
+pasarle el token a una herramienta: pulsa **+ Nueva sesión** en la pestaña o, en la bandeja,
+**Herramientas ▸ Sesiones API ▸ Nueva sesión...**. Eliges el nombre del cliente, las salas
+(Leer/Publicar; hace falta al menos un permiso), el prefijo, la duración y la lectura máxima, y
+la ventana muestra el token con un botón **Copiar**. Solo las sesiones manuales (programa
+"Manual (creada desde la app)") permiten **Copiar token** más tarde, desde la pestaña o la
+bandeja, mientras la sesión exista. Ese token se guarda **solo en memoria** (nunca en disco ni
+en los logs) y se pierde al cerrar la aplicación o revocar la sesión. Una sesión que pidió un
+programa nunca guarda su token. Hace falta que la API esté en marcha; si no, se muestra el
+motivo.
 
 ### Usarla
 
@@ -256,7 +270,7 @@ No se pueden pedir salas concretas.
 
 ```
 curl --unix-socket "$S" http://local/v1/sessions -H 'Content-Type: application/json' \
-  -d '{"clientName": "my-tool", "ttlHours": 1, "permissions": ["READ"], "prefixTemplateId": "robot"}'
+  -d '{"clientName": "my-tool", "ttlHours": 1, "permissions": ["READ"], "prefixTemplateId": "bot"}'
 ```
 
 `GET /v1/prefix-templates` (sin token) lista las plantillas de prefijo y la que está por
@@ -264,13 +278,13 @@ defecto (`defaultId`, `null` si no hay):
 
 ```
 curl --unix-socket "$S" http://local/v1/prefix-templates
-# -> {"items": [{"id": "robot-cliente", "name": "Robot con cliente", "text": "🤖 [{cliente}] "},
-#               {"id": "robot", "name": "Robot", "text": "🤖 "}],
-#     "defaultId": "robot-cliente"}
+# -> {"items": [{"id": "client-bot", "name": "ClientBot", "text": "🤖 [{cliente}] ", "builtIn": true},
+#               {"id": "bot", "name": "Bot", "text": "🤖 ", "builtIn": true}],
+#     "defaultId": "client-bot"}
 ```
 
-Las dos plantillas de fábrica tienen ids fijos: `robot-cliente` ("Robot con cliente") y
-`robot` ("Robot"). Las que crees tú reciben un id aleatorio.
+Cada plantilla indica con `builtIn` si es de fábrica. Las dos de fábrica tienen ids fijos:
+`client-bot` ("ClientBot") y `bot` ("Bot"). Las que crees tú reciben un id aleatorio.
 
 ### Permisos, opciones por sesión y prefijo
 
@@ -285,13 +299,13 @@ Las dos plantillas de fábrica tienen ids fijos: `robot-cliente` ("Robot con cli
 - En la misma ventana eliges, **para esa sesión**, el prefijo, la duración (1 / 4 / 8 / 24 h)
   y la lectura máxima (100 / 500 / 1000). Aparecen preseleccionados los que pidió el cliente
   (ver arriba) o, si no pidió nada, los de la pestaña.
-- **Plantillas de prefijo**: en la pestaña **API local** mantienes una lista global de
-  plantillas (nombre y texto) y marcas una por defecto. En el texto, `{cliente}` se sustituye
-  por el nombre del cliente; cualquier otra llave se publica tal cual. Por defecto existen
-  "Robot con cliente" (`🤖 [{cliente}] `, id `robot-cliente`, la plantilla por defecto) y
-"Robot" (`🤖 `, id `robot`). En la
-  ventana de aprobación eliges una plantilla o **Sin prefijo**; si no hay plantillas, los
-  mensajes salen sin prefijo.
+- **Plantillas de prefijo**: en la pestaña **API local** una tabla lista las plantillas
+  (nombre y texto) y un botón de opción marca la plantilla por defecto (o **Sin prefijo**).
+  En el texto, `{cliente}` se sustituye por el nombre del cliente; cualquier otra llave se
+  publica tal cual. Siempre existen dos plantillas **de fábrica**, que no se pueden editar ni
+  borrar (se marcan con 🔒): "ClientBot" (`🤖 [{cliente}] `, id `client-bot`, la plantilla por
+  defecto) y "Bot" (`🤖 `, id `bot`). Además puedes añadir **plantillas propias**, que sí se
+  editan y se borran. En la ventana de aprobación eliges una plantilla o **Sin prefijo**.
 - El texto de la plantilla se copia a la sesión al aprobarla: editar o borrar la plantilla
   después no cambia el prefijo de las sesiones ya abiertas.
 - Una sala no concedida a la sesión responde `404`.
@@ -375,6 +389,7 @@ El diseño completo y las decisiones están en [`code/DESIGN.md`](code/DESIGN.md
     │   ├── local_api_routes.py        API local: rutas HTTP (GET /v1 las describe)
     │   ├── local_api_server.py        API local: servidor sobre el socket Unix
     │   ├── api_approval_dialog.py     API local: ventana para aprobar una sesión
+    │   ├── manual_session_dialog.py   API local: ventana para crear una sesión a mano
     │   ├── local_api_window.py        Pestaña API local
     │   ├── icons/                     Icono symbolic de la bandeja
     │   └── sounds/default/            501 sonidos CC0 en seis categorías y LICENSES.md

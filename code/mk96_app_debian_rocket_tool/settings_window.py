@@ -17,7 +17,7 @@ from mk96_app_debian_rocket_tool.servers_window import ServersWindow
 # Reuniones pide el del calendario, que se ajusta a la pantalla.
 SERVERS_SIZE = (660, 560)
 ALERTS_SIZE = (660, 780)
-LOCAL_API_SIZE = (660, 780)
+LOCAL_API_SIZE = (660, 900)
 
 
 PAGES = ("servidores", "alertas", "reuniones", "api_local")

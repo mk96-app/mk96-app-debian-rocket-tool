@@ -117,16 +117,19 @@ python3 -m pytest                        # corre los tests de lógica pura
   limitación de inicios de sesión (uno pendiente; 3 denegaciones/caducidades en 10 min
   bloquean los inicios 10 min) y limitador de 120 publicaciones/min por sesión. También define
   `SessionOptions` (duración, límite de lectura y texto de la plantilla de prefijo, copiado al
-  aprobar la sesión), `render_prefix` (sustituye `{cliente}` con `str.replace`; otras llaves
+  aprobar la sesión; `MANUAL_PROGRAM` y `Session.is_manual` marcan las sesiones creadas a mano),
+  `render_prefix` (sustituye `{cliente}` con `str.replace`; otras llaves
   quedan literales) y `describe_program` (nombre amigable del programa que llama, a partir de
-  la cadena de procesos). Protegida con
+  la cadena de procesos). Las sesiones manuales (`create(..., keep_token=True)`) guardan además
+  su token en claro, solo en memoria, para `token_for(session_id)`; se descarta al revocarla,
+  caducar o parar la API, y las demás sesiones nunca lo guardan. Protegida con
   un lock: la usan varios hilos de petición.
 - **`local_api_routes.py`** — convierte (método, ruta, cabeceras, cuerpo) en una respuesta,
   con los servicios inyectados (sesiones, copia de la config, acceso a Rocket.Chat, callback
   de aprobación, que devuelve decisión, permisos y `SessionOptions`). `parse_requested_options`
   valida las opciones que el cliente pide al iniciar sesión (`SessionRequestOptions`, solo
   rellenan la ventana; inválidas → `400` con `errors`), y `GET /v1/prefix-templates` (sin
-  token) lista las plantillas. Aquí viven la validación,
+  token) lista las plantillas, con el campo `builtIn`. Aquí viven la validación,
   el prefijo de la sesión y los errores
   `application/problem+json`. La tabla `ROUTES` genera `GET /v1`, la referencia para los
   clientes; un test comprueba que todas las rutas aparecen.
@@ -143,10 +146,17 @@ python3 -m pytest                        # corre los tests de lógica pura
   iniciales salen de lo que pidió el cliente (marcados "(solicitado)") o de los de la pestaña
   (`initial_selection`, pura); deniega sola a los 60 s. Se abre con
   `GLib.idle_add` para que reciba el foco. Solo recoge la decisión y las opciones; `app.py` las devuelve a las rutas, que crean la sesión.
+- **`manual_session_dialog.py`** — ventana (`NewSessionDialog`) para crear una sesión a mano:
+  nombre del cliente, salas (leer/publicar), prefijo, duración y lectura máxima; "Crear" se
+  habilita solo con nombre válido y algún permiso (`can_create`, pura). Delega la creación en un
+  callback que devuelve el token y lo muestra con un botón "Copiar"; los errores del callback se
+  muestran sin token y la ventana no es modal. Reutiliza los constructores de `api_approval_dialog.py`.
 - **`local_api_window.py`** — pestaña "API local" de la ventana de Configuración: interruptor,
-  duración y límite de lectura por defecto, plantillas de prefijo (lista global y plantilla por
-  defecto), salas expuestas con permisos de leer/publicar y
-  sesiones activas (dos líneas por sesión, `describe_session`) con revocación. Solo edita la config y avisa por callbacks; `app.py` es
+  duración y límite de lectura por defecto, tabla de plantillas de prefijo (las dos de fábrica
+  `client-bot` y `bot`, con 🔒 y sin botones, más las propias; botón de opción para la
+  predeterminada), salas expuestas con permisos de leer/publicar y
+  sesiones activas (dos líneas por sesión, `describe_session`) con revocación, "+ Nueva sesión" y
+  "Copiar token" (solo sesiones manuales). Solo edita la config y avisa por callbacks; `app.py` es
   dueña del servidor y de las sesiones. El selector de salas (`gtk_helpers.open_room_picker`)
   se movió a `gtk_helpers.py` y lo comparte el panel Alertas.
 - **Conexión de la API local** — `app.py` arranca/para el servidor cuando cambia
@@ -155,7 +165,11 @@ python3 -m pytest                        # corre los tests de lógica pura
   `_request_approval` empaqueta la petición en un `PendingApproval` (petición, copia de ajustes,
   generación) y devuelve `(decisión, permisos, opciones)`; tiempo agotado, abandono o API
   parada dan `TIMEOUT`/`DENIED` sin opciones; `tray.py` muestra un submenú "API local" (una entrada por
-  sesión para revocarla, más "Revocar todas") solo mientras la API está activa.
+  sesión para revocarla, más "Revocar todas") solo mientras la API está activa; las sesiones
+  manuales añaden "Copiar token" y el submenú ofrece "Nueva sesión...". `app.py` crea las
+  sesiones manuales (`_create_manual_session`), copia el token al portapapeles
+  (`_copy_session_token`, nunca lo registra) y, con la API parada, no crea nada: muestra el
+  motivo en la pestaña y en una notificación.
 
 ## Almacenamiento y persistencia
 
@@ -166,10 +180,10 @@ python3 -m pytest                        # corre los tests de lógica pura
 - **API local**: `api_local` en el mismo `config.yaml` (`activa`, `ttl_horas`,
   `max_mensajes_lectura`, `plantillas` (`id`, `nombre`, `texto`), `plantilla_defecto`,
   `salas` con `leer`/`publicar`; sin `plantillas` se crean las dos de fábrica (ids fijos
-  `robot-cliente` y `robot`) y una lista
+  `client-bot` y `bot`, siempre presentes y no editables) y una lista
   vacía se respeta); desactivada por defecto y sin salas
-  expuestas. Los tokens nunca se guardan: solo el SHA-256 de cada token de sesión vive en
-  memoria y las sesiones se pierden al reiniciar.
+  expuestas. Los tokens nunca se guardan en disco: de cada sesión vive en memoria el SHA-256 de su token
+  (más el token en claro, solo en las sesiones manuales) y las sesiones se pierden al reiniciar.
 - **Sonidos de usuario**: `~/.local/share/mk96-app-debian-rocket-tool/sounds/user/` — el
   paquete Debian nunca escribe ni limpia ahí, así que sobrevive a actualizaciones,
   reinstalaciones o `apt purge` seguido de reinstalación.

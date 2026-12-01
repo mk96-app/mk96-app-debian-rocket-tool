@@ -14,7 +14,7 @@ from mk96_app_debian_rocket_tool.local_api_routes import (
     RoomUnavailable,
     SessionRequestOptions,
 )
-from mk96_app_debian_rocket_tool.local_api_sessions import SessionOptions
+from mk96_app_debian_rocket_tool.local_api_sessions import Grant, SessionOptions
 from mk96_app_debian_rocket_tool.rest_client import AuthError, RestApiError
 
 EXPOSURE = {
@@ -263,3 +263,85 @@ def test_pending_approval_timeout_returns_no_options_and_schedules_close(monkeyp
     pending = scheduled[1][1]
     assert isinstance(pending, PendingApproval) and pending.abandoned
     assert pending.request is request
+
+
+class FakeClipboard:
+    def __init__(self):
+        self.text = None
+        self.stored = False
+
+    def set_text(self, text, length):
+        self.text = text
+
+    def store(self):
+        self.stored = True
+
+
+REAL_GRANTS = {"exp-1": Grant("exp-1", True, False)}
+
+
+def _app_with_store():
+    from mk96_app_debian_rocket_tool.local_api_sessions import SessionStore
+
+    application = Application.__new__(Application)
+    application._api_sessions = SessionStore()
+    application._refreshed = 0
+    application._refresh_api_sessions = lambda: setattr(
+        application, "_refreshed", application._refreshed + 1
+    )
+    return application
+
+
+def test_create_manual_session_returns_token_and_lists_it():
+    from mk96_app_debian_rocket_tool.local_api_sessions import MANUAL_PROGRAM
+
+    application = _app_with_store()
+    token = application._create_manual_session("tool", REAL_GRANTS, OPTIONS)
+    assert token
+    (session,) = application._api_sessions.active()
+    assert session.is_manual and session.program == MANUAL_PROGRAM
+    assert session.client_name == "tool"
+    assert application._api_sessions.token_for(session.session_id) == token
+    assert application._refreshed == 1
+
+
+def test_create_manual_session_without_api_raises_without_creating():
+    application = _app_with_store()
+    application._api_sessions = None
+    with pytest.raises(RuntimeError):
+        application._create_manual_session("tool", REAL_GRANTS, OPTIONS)
+
+
+def test_copy_token_of_manual_session_puts_it_on_the_clipboard(monkeypatch):
+    application = _app_with_store()
+    clipboard = FakeClipboard()
+    monkeypatch.setattr(app_module, "_get_clipboard", lambda: clipboard)
+    token = application._create_manual_session("tool", REAL_GRANTS, OPTIONS)
+    application._copy_session_token(application._api_sessions.active()[0].session_id)
+    assert clipboard.text == token and clipboard.stored
+
+
+def test_copy_token_noop_for_requested_session(monkeypatch):
+    application = _app_with_store()
+    clipboard = FakeClipboard()
+    monkeypatch.setattr(app_module, "_get_clipboard", lambda: clipboard)
+    session, _token = application._api_sessions.create(
+        "cli", ["curl"], "curl", "/home/u", 42, REAL_GRANTS, OPTIONS
+    )
+    application._copy_session_token(session.session_id)
+    application._copy_session_token("unknown")
+    assert clipboard.text is None and not clipboard.stored
+
+
+def test_new_session_dialog_when_api_stopped_shows_reason_and_opens_nothing(monkeypatch):
+    application = _app_with_store()
+    application._api_sessions = None
+    application._api_server = None
+    application._api_status = None
+    application._new_session_dialog = None
+    shown = []
+    application._set_api_status = shown.append
+    monkeypatch.setattr(app_module, "notify_error", lambda *a: shown.append(a))
+    application._open_new_session_dialog()
+    assert application._new_session_dialog is None
+    assert len(shown) == 2

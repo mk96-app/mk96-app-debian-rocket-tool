@@ -527,7 +527,7 @@ class LocalApiRoutes:
                     '-d \'{"clientName": "my-tool"}\'',
                     f"{base}/v1/sessions -H 'Content-Type: application/json' "
                     '-d \'{"clientName": "my-tool", "ttlHours": 1, "permissions": ["READ"], '
-                    '"prefixTemplateId": "robot"}\'',
+                    '"prefixTemplateId": "bot"}\'',
                     f"{base}/v1/rooms -H 'Authorization: Bearer <token>'",
                     f"{base}/v1/rooms/<roomId>/messages?pageSize=50 "
                     "-H 'Authorization: Bearer <token>'",
