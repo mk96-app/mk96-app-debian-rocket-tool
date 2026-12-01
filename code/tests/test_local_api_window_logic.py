@@ -29,7 +29,9 @@ EXPOSURES = {
 
 
 def test_describe_session_two_lines():
-    session = _session({"e1": Grant("e1", True, True), "e2": Grant("e2", True, False)})
+    session = _session(
+        {"e1": Grant("e1", True, True), "e2": Grant("e2", True, False)}, prefix="🤖 [{cliente}] "
+    )
     first, second = describe_session(session, EXPOSURES, "/home/u", NOW.replace(hour=10))
     assert first == "claude-code   Claude Code · ~/repos/app"
     assert second == (
@@ -43,12 +45,6 @@ def test_describe_session_no_prefix_and_unknown_cwd():
     first, second = describe_session(session, EXPOSURES, "/home/u", NOW.replace(hour=10))
     assert first == "claude-code   Claude Code · desconocida"
     assert second == "#Mk96TempChannel (publicar) · sin prefijo · caduca 18:40"
-
-
-def test_describe_session_prefix_shown_stripped():
-    session = _session({"e1": Grant("e1", True, False)}, prefix="🤖 [{cliente}] ")
-    _first, second = describe_session(session, EXPOSURES, "/home/u", NOW.replace(hour=10))
-    assert second == "#Mk96TempChannel (leer) · prefijo 🤖 [{cliente}] · caduca 18:40"
 
 
 def test_describe_session_room_removed_from_config_shows_id_fallback():

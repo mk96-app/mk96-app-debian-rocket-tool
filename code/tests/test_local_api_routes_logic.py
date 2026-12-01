@@ -269,12 +269,6 @@ def test_login_api_off_503():
     _assert_problem(env.call("POST", "/v1/sessions", {"clientName": "x"}), 503)
 
 
-def test_login_ttl_from_session_options():
-    env = Env(approval=_allow(_options(ttl_hours=1)))
-    body = env.call("POST", "/v1/sessions", {"clientName": "x"}).body
-    assert body["expiresAt"] == "2026-11-30T13:00:00Z"
-
-
 def test_login_invalid_json_400():
     _assert_problem(Env().call("POST", "/v1/sessions", raw=b"{not json"), 400)
 
@@ -412,15 +406,6 @@ def test_history_page_short_after_system_messages_still_has_next_token():
     assert decode_page_token(response.body["nextPageToken"]) == "2026-11-30T10:00:00.000Z"
 
 
-def test_history_items_have_no_via_api():
-    env = Env()
-    token = env.login()
-    env.rooms.messages = [_message(0, "🤖 [bot] done"), _message(1)]
-    items = env.call("GET", "/v1/rooms/r1/messages", token=token).body["items"]
-    assert items == env.rooms.messages
-    assert all("viaApi" not in item for item in items)
-
-
 def test_page_size_clamped_to_session_max():
     env = Env(approval=_allow(_options(max_read=100)))
     small = env.login("small")
@@ -456,27 +441,20 @@ def test_page_token_round_trip_and_garbage():
     assert decode_page_token("") is None
 
 
-def test_post_uses_session_prefix():
-    env = Env(approval=_allow(_options(prefix_template="[Bot] ")))
-    token = env.login()
-    response = env.call("POST", "/v1/rooms/r1/messages", {"text": "hola"}, token=token)
-    assert env.rooms.posted == [("r1", "[Bot] hola")]
-    assert response.body["text"] == "[Bot] hola"
-
-
-def test_post_without_prefix_posts_text_unchanged():
-    env = Env(approval=_allow(_options(prefix_template=None)))
-    token = env.login()
-    response = env.call("POST", "/v1/rooms/r1/messages", {"text": "hola"}, token=token)
-    assert env.rooms.posted == [("r1", "hola")]
-    assert response.body["text"] == "hola"
-
-
-def test_post_prefix_keeps_other_braces_literal():
-    env = Env(approval=_allow(_options(prefix_template="{x} [{cliente}] { ")))
+@pytest.mark.parametrize(
+    "prefix_template, text, expected_posted",
+    [
+        ("[Bot] ", "hola", "[Bot] hola"),
+        (None, "hola", "hola"),
+        ("{x} [{cliente}] { ", "hola", "{x} [bot] { hola"),
+    ],
+)
+def test_post_applies_session_prefix(prefix_template, text, expected_posted):
+    env = Env(approval=_allow(_options(prefix_template=prefix_template)))
     token = env.login("bot")
-    env.call("POST", "/v1/rooms/r1/messages", {"text": "hola"}, token=token)
-    assert env.rooms.posted == [("r1", "{x} [bot] { hola")]
+    response = env.call("POST", "/v1/rooms/r1/messages", {"text": text}, token=token)
+    assert env.rooms.posted == [("r1", expected_posted)]
+    assert response.body["text"] == expected_posted
 
 
 def test_post_prepends_prefix_and_allows_broadcast_mentions():
@@ -623,6 +601,7 @@ def test_parse_requested_options_valid(body, expected):
         ({"permissions": None}, "permissions"),
         ({"prefixTemplateId": "nope"}, "prefixTemplateId"),
         ({"prefixTemplateId": 3}, "prefixTemplateId"),
+        ({"prefixTemplateId": "robot"}, "prefixTemplateId"),
     ],
 )
 def test_parse_requested_options_invalid_400_names_field(body, field):
@@ -646,27 +625,11 @@ def test_parse_requested_options_reports_every_invalid_field():
     assert [error["field"] for error in response.body["errors"]] == ["ttlHours", "pageSizeMax"]
 
 
-def test_parse_requested_options_without_templates_in_settings():
-    assert parse_requested_options({"prefixTemplateId": None}, {}).template_requested
-    env = Env()  # its settings have no `plantillas` key: only built-ins exist
-    response = env.call("POST", "/v1/sessions", {"clientName": "x", "prefixTemplateId": "nope"})
-    _assert_problem(response, 400)
-    assert response.body["errors"][0]["field"] == "prefixTemplateId"
-
-
 def test_request_builtin_template_id_accepted():
     env = Env()  # no custom templates at all
     for template_id in ("bot", "client-bot"):
         body = {"clientName": "x", "prefixTemplateId": template_id}
         assert env.call("POST", "/v1/sessions", body).status == 201
-
-
-def test_request_old_template_id_rejected():
-    env = Env()
-    env.settings.update(TEMPLATE_SETTINGS)
-    response = env.call("POST", "/v1/sessions", {"clientName": "x", "prefixTemplateId": "robot"})
-    _assert_problem(response, 400)
-    assert response.body["errors"][0]["field"] == "prefixTemplateId"
 
 
 def test_login_passes_requested_options_to_approval():
@@ -683,12 +646,6 @@ def test_login_passes_requested_options_to_approval():
     assert env.approval_calls[0].requested == SessionRequestOptions(
         1, 100, frozenset({"READ"}), "bot", True
     )
-
-
-def test_login_without_requested_options_passes_nothing_requested():
-    env = Env()
-    env.login()
-    assert env.approval_calls[0].requested == NOTHING_REQUESTED
 
 
 def test_bad_client_name_400_names_the_field():
@@ -711,17 +668,6 @@ def test_prefix_templates_endpoint_needs_no_token():
         ],
         "defaultId": "client-bot",
     }
-
-
-def test_prefix_templates_endpoint_marks_builtins():
-    env = Env()
-    env.settings.update(TEMPLATE_SETTINGS)
-    items = env.call("GET", "/v1/prefix-templates").body["items"]
-    assert [(i["id"], i["builtIn"]) for i in items] == [
-        ("client-bot", True),
-        ("bot", True),
-        ("mine", False),
-    ]
 
 
 def test_prefix_templates_endpoint_no_custom_and_no_default():

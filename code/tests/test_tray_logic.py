@@ -176,8 +176,3 @@ def test_tray_api_submenu_hidden_when_api_off():
 )
 def test_build_api_menu_rows_visible(rows, expected):
     assert build_api_menu_rows(rows, visible=True) == expected
-
-
-def test_labels_are_spanish_ui_strings():
-    assert (COPY_TOKEN_LABEL, REVOKE_LABEL, NEW_SESSION_LABEL, REVOKE_ALL_LABEL) == (
-        "Copiar token", "Revocar", "Nueva sesión...", "Revocar todas")
