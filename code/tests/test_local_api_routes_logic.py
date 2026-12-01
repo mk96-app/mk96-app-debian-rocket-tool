@@ -12,12 +12,12 @@ from mk96_app_debian_rocket_tool.local_api_routes import (
     RoomUnavailable,
     decode_page_token,
     encode_page_token,
-    is_api_message,
 )
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     Grant,
     LoginGuard,
     PostRateLimiter,
+    SessionOptions,
     SessionStore,
 )
 from mk96_app_debian_rocket_tool.rest_client import RestApiError
@@ -25,6 +25,16 @@ from mk96_app_debian_rocket_tool.rest_client import RestApiError
 START = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
 SOCKET = "/run/user/1000/mk96-rocket-tool/api.sock"
 PROBLEM = "application/problem+json"
+ROBOT_TEMPLATE = "🤖 [{cliente}] "
+GRANTS = {"r1": Grant("r1", True, True), "r2": Grant("r2", True, False)}
+
+
+def _options(ttl_hours=8, max_read=100, prefix_template=ROBOT_TEMPLATE):
+    return SessionOptions(ttl_hours=ttl_hours, max_read=max_read, prefix_template=prefix_template)
+
+
+def _allow(options=None):
+    return lambda _request: ("ALLOWED", GRANTS, options or _options())
 
 
 class FakeClock:
@@ -77,22 +87,12 @@ def _exposure(exp_id, leer=True, publicar=True):
 class Env:
     def __init__(self, approval=None):
         self.clock = FakeClock()
-        self.settings = {
-            "activa": True,
-            "ttl_horas": 8,
-            "max_mensajes_lectura": 100,
-            "salas": [_exposure("r1"), _exposure("r2")],
-        }
+        self.settings = {"activa": True, "salas": [_exposure("r1"), _exposure("r2")]}
         self.rooms = FakeRooms()
         self.login_guard = LoginGuard(clock=self.clock)
         self.sessions = SessionStore(clock=self.clock)
-        self.approval_calls: list[tuple] = []
-        self.approval = approval or (
-            lambda name, chain, exps: (
-                "ALLOWED",
-                {"r1": Grant("r1", True, True), "r2": Grant("r2", True, False)},
-            )
-        )
+        self.approval_calls: list = []
+        self.approval = approval or _allow()
         self.routes = LocalApiRoutes(
             sessions=self.sessions,
             login_guard=self.login_guard,
@@ -103,16 +103,18 @@ class Env:
             socket_path=SOCKET,
         )
 
-    def _approve(self, name, chain, exposures):
-        self.approval_calls.append((name, chain, exposures))
-        return self.approval(name, chain, exposures)
+    def _approve(self, request):
+        self.approval_calls.append(request)
+        return self.approval(request)
 
-    def call(self, method, path, body=None, token=None, raw=None):
+    def call(
+        self, method, path, body=None, token=None, raw=None, chain=("curl", "bash"), pid=1, cwd=None
+    ):
         headers = {}
         if token is not None:
             headers["authorization"] = f"Bearer {token}"
         data = raw if raw is not None else (b"" if body is None else json.dumps(body).encode())
-        return self.routes.handle(ApiRequest(method, path, headers, data, ["curl", "bash"], 1, None))
+        return self.routes.handle(ApiRequest(method, path, headers, data, list(chain), pid, cwd))
 
     def login(self, name="claude-code"):
         response = self.call("POST", "/v1/sessions", {"clientName": name})
@@ -139,7 +141,14 @@ def test_root_describes_every_route():
     text = json.dumps(response.body, ensure_ascii=False)
     assert SOCKET in text and "curl --unix-socket" in text
     assert "untrusted" in text and "not bound to a process" in text
-    assert "🤖 [" in text and "READ" in text and "POST" in text
+    assert "READ" in text and "POST" in text
+    assert "marker" not in response.body and "viaApi" not in text
+    limits = response.body["limits"]
+    assert limits["ttlHoursOptions"] == [1, 4, 8, 24]
+    assert limits["pageSizeMaxOptions"] == [100, 500, 1000]
+    assert limits["pageSizeDefault"] == 100
+    assert "sessionTtlHours" not in limits and "pageSizeMax" not in limits
+    assert "chosen by the owner" in text
 
 
 def test_login_allowed_returns_token_and_grants():
@@ -151,18 +160,48 @@ def test_login_allowed_returns_token_and_grants():
     assert body["expiresAt"] == "2026-11-30T20:00:00Z"
     rooms = {r["roomId"]: r["permissions"] for r in body["rooms"]}
     assert rooms == {"r1": ["READ", "POST"], "r2": ["READ"]}
-    name, chain, exposures = env.approval_calls[0]
-    assert name == "claude-code" and chain == ["curl", "bash"]
-    assert [e["id"] for e in exposures] == ["r1", "r2"]
+    request = env.approval_calls[0]
+    assert request.client_name == "claude-code" and request.process_chain == ["curl", "bash"]
+    assert [e["id"] for e in request.exposures] == ["r1", "r2"]
+
+
+def test_approval_receives_program_cwd_pid():
+    env = Env()
+    env.call(
+        "POST",
+        "/v1/sessions",
+        {"clientName": "x"},
+        chain=["node (claude)", "bash"],
+        pid=4242,
+        cwd="/home/u/proj",
+    )
+    request = env.approval_calls[0]
+    assert (request.program, request.cwd, request.pid) == ("Claude Code", "/home/u/proj", 4242)
+    session = env.sessions.active()[0]
+    assert (session.program, session.cwd, session.pid) == ("Claude Code", "/home/u/proj", 4242)
+
+
+def test_login_response_reports_session_options():
+    env = Env(approval=_allow(_options(ttl_hours=4, max_read=500, prefix_template="[{cliente}] ")))
+    body = env.call("POST", "/v1/sessions", {"clientName": "bot"}).body
+    assert body["expiresAt"] == "2026-11-30T16:00:00Z"
+    assert (body["ttlHours"], body["pageSizeMax"], body["prefix"]) == (4, 500, "[bot] ")
+    current = env.call("GET", "/v1/sessions/current", token=body["token"]).body
+    assert (current["ttlHours"], current["pageSizeMax"], current["prefix"]) == (4, 500, "[bot] ")
+
+
+def test_login_without_template_reports_null_prefix():
+    env = Env(approval=_allow(_options(prefix_template=None)))
+    assert env.call("POST", "/v1/sessions", {"clientName": "x"}).body["prefix"] is None
 
 
 def test_login_denied_403_code_DENIED():
-    env = Env(approval=lambda *_: ("DENIED", {}))
+    env = Env(approval=lambda *_: ("DENIED", {}, None))
     _assert_problem(env.call("POST", "/v1/sessions", {"clientName": "x"}), 403, "DENIED")
 
 
 def test_login_timeout_403_code_TIMEOUT():
-    env = Env(approval=lambda *_: ("TIMEOUT", {}))
+    env = Env(approval=lambda *_: ("TIMEOUT", {}, None))
     _assert_problem(env.call("POST", "/v1/sessions", {"clientName": "x"}), 403, "TIMEOUT")
 
 
@@ -172,7 +211,7 @@ def test_login_guard_released_when_approval_raises():
 
     env = Env(approval=boom)
     _assert_problem(env.call("POST", "/v1/sessions", {"clientName": "x"}), 500)
-    env.approval = lambda *_: ("DENIED", {})
+    env.approval = lambda *_: ("DENIED", {}, None)
     _assert_problem(env.call("POST", "/v1/sessions", {"clientName": "x"}), 403, "DENIED")
     assert len(env.approval_calls) == 2
 
@@ -185,7 +224,7 @@ def test_login_pending_409():
 
 
 def test_login_locked_429_with_retry_after():
-    env = Env(approval=lambda *_: ("DENIED", {}))
+    env = Env(approval=lambda *_: ("DENIED", {}, None))
     for _ in range(3):
         env.call("POST", "/v1/sessions", {"clientName": "x"})
     response = env.call("POST", "/v1/sessions", {"clientName": "x"})
@@ -212,11 +251,11 @@ def test_login_without_exposed_rooms_403_NO_ROOMS_and_guard_free():
     ],
 )
 def test_login_allowed_without_effective_grants_403_DENIED(grants):
-    env = Env(approval=lambda *_: ("ALLOWED", grants))
+    env = Env(approval=lambda *_: ("ALLOWED", grants, _options()))
     _assert_problem(env.call("POST", "/v1/sessions", {"clientName": "x"}), 403, "DENIED")
     assert env.sessions.active() == []
     # Counted as a refusal: two more refusals lock logins.
-    env.approval = lambda *_: ("DENIED", {})
+    env.approval = lambda *_: ("DENIED", {}, None)
     for _ in range(2):
         env.call("POST", "/v1/sessions", {"clientName": "x"})
     _assert_problem(env.call("POST", "/v1/sessions", {"clientName": "x"}), 429)
@@ -228,9 +267,8 @@ def test_login_api_off_503():
     _assert_problem(env.call("POST", "/v1/sessions", {"clientName": "x"}), 503)
 
 
-def test_login_ttl_from_settings():
-    env = Env()
-    env.settings["ttl_horas"] = 1
+def test_login_ttl_from_session_options():
+    env = Env(approval=_allow(_options(ttl_hours=1)))
     body = env.call("POST", "/v1/sessions", {"clientName": "x"}).body
     assert body["expiresAt"] == "2026-11-30T13:00:00Z"
 
@@ -350,9 +388,8 @@ def test_history_paginates_with_page_token():
     response = env.call("GET", "/v1/rooms/r1/messages?pageSize=500", token=token)
     assert response.status == 200
     items = response.body["items"]
-    assert len(items) == 100  # capped at max_mensajes_lectura
+    assert len(items) == 100  # capped at the session's max_read
     assert env.rooms.history_calls[-1] == ("r1", 100, None)
-    assert items[0]["viaApi"] is True and items[1]["viaApi"] is False
     page_token = response.body["nextPageToken"]
     assert decode_page_token(page_token) == items[-1]["ts"]
     env.rooms.messages = [_message(1)]
@@ -373,17 +410,31 @@ def test_history_page_short_after_system_messages_still_has_next_token():
     assert decode_page_token(response.body["nextPageToken"]) == "2026-11-30T10:00:00.000Z"
 
 
-def test_history_does_not_mutate_service_items():
+def test_history_items_have_no_via_api():
     env = Env()
     token = env.login()
-    env.rooms.messages = [_message(1)]
-    env.call("GET", "/v1/rooms/r1/messages", token=token)
-    assert "viaApi" not in env.rooms.messages[0]
+    env.rooms.messages = [_message(0, "🤖 [bot] done"), _message(1)]
+    items = env.call("GET", "/v1/rooms/r1/messages", token=token).body["items"]
+    assert items == env.rooms.messages
+    assert all("viaApi" not in item for item in items)
+
+
+def test_page_size_clamped_to_session_max():
+    env = Env(approval=_allow(_options(max_read=100)))
+    small = env.login("small")
+    env.approval = _allow(_options(max_read=1000))
+    large = env.login("large")
+    env.rooms.messages = [_message(i % 60) for i in range(1200)]
+    env.call("GET", "/v1/rooms/r1/messages?pageSize=5000", token=small)
+    assert env.rooms.history_calls[-1] == ("r1", 100, None)
+    env.call("GET", "/v1/rooms/r1/messages?pageSize=5000", token=large)
+    assert env.rooms.history_calls[-1] == ("r1", 1000, None)
+    env.call("GET", "/v1/rooms/r1/messages?pageSize=700", token=large)
+    assert env.rooms.history_calls[-1] == ("r1", 700, None)
 
 
 def test_history_default_page_size_100():
-    env = Env()
-    env.settings["max_mensajes_lectura"] = 500
+    env = Env(approval=_allow(_options(max_read=500)))
     token = env.login()
     env.call("GET", "/v1/rooms/r1/messages", token=token)
     assert env.rooms.history_calls[-1] == ("r1", 100, None)
@@ -403,10 +454,27 @@ def test_page_token_round_trip_and_garbage():
     assert decode_page_token("") is None
 
 
-def test_is_api_message():
-    assert is_api_message("🤖 [claude-code] hi")
-    assert not is_api_message("hi 🤖 [claude-code] ")
-    assert not is_api_message("🤖 [bad/name] hi")
+def test_post_uses_session_prefix():
+    env = Env(approval=_allow(_options(prefix_template="[Bot] ")))
+    token = env.login()
+    response = env.call("POST", "/v1/rooms/r1/messages", {"text": "hola"}, token=token)
+    assert env.rooms.posted == [("r1", "[Bot] hola")]
+    assert response.body["text"] == "[Bot] hola"
+
+
+def test_post_without_prefix_posts_text_unchanged():
+    env = Env(approval=_allow(_options(prefix_template=None)))
+    token = env.login()
+    response = env.call("POST", "/v1/rooms/r1/messages", {"text": "hola"}, token=token)
+    assert env.rooms.posted == [("r1", "hola")]
+    assert response.body["text"] == "hola"
+
+
+def test_post_prefix_keeps_other_braces_literal():
+    env = Env(approval=_allow(_options(prefix_template="{x} [{cliente}] { ")))
+    token = env.login("bot")
+    env.call("POST", "/v1/rooms/r1/messages", {"text": "hola"}, token=token)
+    assert env.rooms.posted == [("r1", "{x} [bot] { hola")]
 
 
 def test_post_prepends_marker_and_allows_broadcast_mentions():

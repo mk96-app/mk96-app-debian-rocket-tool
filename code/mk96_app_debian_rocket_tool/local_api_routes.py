@@ -9,15 +9,15 @@ import base64
 import binascii
 import json
 import logging
-import re
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from http import HTTPStatus
 from typing import Protocol
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from mk96_app_debian_rocket_tool.config import API_READ_LIMIT_OPTIONS, API_TTL_HOURS_OPTIONS
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     LOGIN_LOCKED,
     LOGIN_PENDING,
@@ -26,8 +26,11 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     LoginGuard,
     PostRateLimiter,
     Session,
+    SessionOptions,
     SessionStore,
+    describe_program,
     effective_grant,
+    render_prefix,
     sanitize_client_name,
 )
 from mk96_app_debian_rocket_tool.rest_client import RestApiError
@@ -39,8 +42,6 @@ DEFAULT_PAGE_SIZE = 100
 APPROVAL_TIMEOUT_S = 60
 JSON_TYPE = "application/json"
 PROBLEM_TYPE = "application/problem+json"
-MARKER_FORMAT = "🤖 [{client}] "
-API_MESSAGE_RE = re.compile(r"^🤖 \[[A-Za-z0-9 ._-]{1,32}\] ")
 ROOM_ID_PARAM = "{roomId}"
 PERMISSION_READ = "READ"
 PERMISSION_POST = "POST"
@@ -58,22 +59,25 @@ ROUTES: list[tuple[str, str, str, str]] = [
         "/v1/sessions",
         "none (owner approves in a popup)",
         'Request a session. Body {"clientName": "..."}. Blocks until the owner decides '
-        f"(up to {APPROVAL_TIMEOUT_S} s). 201 {{sessionId, token, expiresAt, rooms}}.",
+        f"(up to {APPROVAL_TIMEOUT_S} s). 201 {{sessionId, token, expiresAt, ttlHours, "
+        "pageSizeMax, prefix, rooms}.",
     ),
-    ("GET", "/v1/sessions/current", "token", "Session info: client name, expiry, rooms."),
+    ("GET", "/v1/sessions/current", "token", "Session info: client name, expiry, options, rooms."),
     ("DELETE", "/v1/sessions/current", "token", "Log out (204)."),
     ("GET", "/v1/rooms", "token", "Rooms granted to this session."),
     (
         "GET",
         f"/v1/rooms/{ROOM_ID_PARAM}/messages",
         "token + READ",
-        "History, newest first. Query: pageSize, pageToken (from nextPageToken).",
+        "History, newest first. Query: pageSize (up to the session's pageSizeMax), pageToken "
+        "(from nextPageToken).",
     ),
     (
         "POST",
         f"/v1/rooms/{ROOM_ID_PARAM}/messages",
         "token + POST",
-        'Post a message. Body {"text": "..."}. The marker is prepended. 201 {id, ts, text}.',
+        'Post a message. Body {"text": "..."}. The session prefix (if any) is prepended. '
+        "201 {id, ts, text}.",
     ),
 ]
 
@@ -120,7 +124,20 @@ class RoomService(Protocol):
     def post(self, exposure: dict, text: str) -> dict: ...
 
 
-ApprovalFn = Callable[[str, list[str], list[dict]], tuple[str, dict[str, Grant]]]
+@dataclass(frozen=True)
+class ApprovalRequest:
+    """What the owner sees in the approval popup."""
+
+    client_name: str
+    process_chain: list[str]
+    program: str  # friendly name, see describe_program
+    cwd: str | None
+    pid: int
+    exposures: list[dict]
+
+
+# Returns (decision, grants, options); options is None unless the decision is ALLOWED.
+ApprovalFn = Callable[[ApprovalRequest], tuple[str, dict[str, Grant], SessionOptions | None]]
 
 
 class _Problem(Exception):
@@ -136,10 +153,6 @@ class _Problem(Exception):
         self.headers = headers or {}
 
 
-def is_api_message(text: str) -> bool:
-    return API_MESSAGE_RE.match(text) is not None
-
-
 def encode_page_token(ts: str) -> str:
     return base64.urlsafe_b64encode(ts.encode("utf-8")).decode("ascii")
 
@@ -152,6 +165,16 @@ def decode_page_token(token: str) -> str | None:
     except (binascii.Error, ValueError):
         return None
     return ts or None
+
+
+def _session_options(session: Session) -> dict:
+    """Session JSON fields with the options the owner chose for it."""
+    template = session.options.prefix_template
+    return {
+        "ttlHours": session.options.ttl_hours,
+        "pageSizeMax": session.options.max_read,
+        "prefix": None if template is None else render_prefix(template, session.client_name),
+    }
 
 
 def _iso_utc(moment: datetime) -> str:
@@ -320,7 +343,6 @@ class LocalApiRoutes:
     # --- routes ---------------------------------------------------------------------
 
     def _describe(self, request: ApiRequest, _room_id: str) -> ApiResponse:
-        settings = self._get_settings()
         sock = self._socket_path
         base = f"curl --unix-socket {sock} http://localhost"
         return _json(
@@ -355,15 +377,16 @@ class LocalApiRoutes:
                     "roomId is an opaque id of this API, not the Rocket.Chat room id. A room "
                     "not granted to the session answers 404."
                 ),
-                "marker": (
-                    f"Every posted text gets '{MARKER_FORMAT.format(client='<clientName>')}' "
-                    "prepended; it cannot be disabled. Messages starting with it have "
-                    "viaApi=true."
+                "sessionOptions": (
+                    "The session duration (ttlHours), the read limit (pageSizeMax) and the "
+                    "prefix prepended to every posted text are chosen by the owner per "
+                    "session in the approval popup and reported in the session (login "
+                    "response and GET /v1/sessions/current); prefix is null when none."
                 ),
                 "limits": {
-                    "sessionTtlHours": settings["ttl_horas"],
+                    "ttlHoursOptions": list(API_TTL_HOURS_OPTIONS),
+                    "pageSizeMaxOptions": list(API_READ_LIMIT_OPTIONS),
                     "pageSizeDefault": DEFAULT_PAGE_SIZE,
-                    "pageSizeMax": settings["max_mensajes_lectura"],
                     "postsPerMinutePerSession": POST_LIMIT_PER_WINDOW,
                     "maxBodyBytes": MAX_BODY_BYTES,
                     "onePendingLogin": True,
@@ -411,13 +434,22 @@ class LocalApiRoutes:
                 "Too many refused logins; try later.",
                 headers={"retry-after": str(retry_after)},
             )
+        program = describe_program(request.process_chain)
+        approval = ApprovalRequest(
+            client_name=client_name,
+            process_chain=list(request.process_chain),
+            program=program,
+            cwd=request.process_cwd,
+            pid=request.peer_pid,
+            exposures=exposures,
+        )
         approved = False
         try:
-            decision, grants = self._request_approval(
-                client_name, list(request.process_chain), exposures
-            )
+            decision, grants, options = self._request_approval(approval)
             if decision not in (DECISION_ALLOWED, *REFUSED_DECISIONS):
                 raise ValueError(f"unknown approval decision {decision!r}")
+            if decision == DECISION_ALLOWED and not isinstance(options, SessionOptions):
+                raise ValueError("an approval must carry the session options")
             approved = decision == DECISION_ALLOWED and _has_effective_grant(grants, exposures)
         finally:
             self._login_guard.finish(approved)
@@ -426,8 +458,15 @@ class LocalApiRoutes:
             refusal = DECISION_DENIED if decision == DECISION_ALLOWED else decision
             logger.info("Local API login for %s refused: %s", client_name, refusal)
             raise _Problem(403, "The owner did not approve the session.", code=refusal)
-        ttl = timedelta(hours=settings["ttl_horas"])
-        session, token = self._sessions.create(client_name, request.process_chain, grants, ttl)
+        session, token = self._sessions.create(
+            client_name,
+            request.process_chain,
+            program,
+            request.process_cwd,
+            request.peer_pid,
+            grants,
+            options,
+        )
         logger.info("Local API session %s created for %s", session.session_id, client_name)
         return _json(
             201,
@@ -435,6 +474,7 @@ class LocalApiRoutes:
                 "sessionId": session.session_id,
                 "token": token,
                 "expiresAt": _iso_utc(session.expires_at),
+                **_session_options(session),
                 "rooms": self._room_items(session),
             },
         )
@@ -447,6 +487,7 @@ class LocalApiRoutes:
                 "sessionId": session.session_id,
                 "clientName": session.client_name,
                 "expiresAt": _iso_utc(session.expires_at),
+                **_session_options(session),
                 "rooms": self._room_items(session),
             },
         )
@@ -464,20 +505,18 @@ class LocalApiRoutes:
     def _history(self, request: ApiRequest, room_id: str) -> ApiResponse:
         session = self._authenticate(request)
         exposure = self._granted_room(session, room_id, PERMISSION_READ)
-        page_size, latest = self._page_query(request)
+        page_size, latest = self._page_query(request, session.options.max_read)
         try:
             page = self._rooms.history(exposure, page_size, latest)
         except RoomUnavailable as err:
             raise _Problem(503, "The room's server is not available.") from err
         except RestApiError as err:
             raise _Problem(502, "Rocket.Chat returned an error.") from err
-        items = [{**item, "viaApi": is_api_message(item["text"] or "")} for item in page.items]
         next_token = None if page.next_latest is None else encode_page_token(page.next_latest)
-        return _json(200, {"items": items, "nextPageToken": next_token})
+        return _json(200, {"items": page.items, "nextPageToken": next_token})
 
-    def _page_query(self, request: ApiRequest) -> tuple[int, str | None]:
+    def _page_query(self, request: ApiRequest, max_size: int) -> tuple[int, str | None]:
         query = parse_qs(urlsplit(request.path).query)
-        max_size = self._get_settings()["max_mensajes_lectura"]
         page_size = DEFAULT_PAGE_SIZE
         if "pageSize" in query:
             raw_size = query["pageSize"][0]
@@ -502,7 +541,7 @@ class LocalApiRoutes:
             raise _Problem(
                 429, "Too many posts; slow down.", headers={"retry-after": str(retry_after)}
             )
-        posted_text = MARKER_FORMAT.format(client=session.client_name) + text
+        posted_text = render_prefix(session.options.prefix_template, session.client_name) + text
         try:
             result = self._rooms.post(exposure, posted_text)
         except RoomUnavailable as err:

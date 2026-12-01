@@ -28,6 +28,10 @@ from mk96_app_debian_rocket_tool.local_api_routes import (
     ApiResponse,
 )
 
+# describe_program lives with the session logic (the routes need it and this module
+# imports the routes); re-exported here for the server-side callers.
+from mk96_app_debian_rocket_tool.local_api_sessions import describe_program  # noqa: F401
+
 logger = logging.getLogger(__name__)
 
 SOCKET_DIR_NAME = "mk96-rocket-tool"
@@ -126,46 +130,12 @@ def process_chain(
     return chain
 
 
-KNOWN_PROGRAMS = {
-    "claude": "Claude Code",
-    "code": "VS Code",
-    "codex": "Codex",
-    "cursor": "Cursor",
-}
-SHELLS = frozenset({"bash", "sh", "zsh", "fish", "dash"})
-UNKNOWN_PROGRAM = "desconocido"
-
-
 def read_cwd(pid: int, proc_root: str = "/proc") -> str | None:
     """Working folder of `pid`; None if the process is gone or it cannot be read."""
     try:
         return os.readlink(f"{proc_root}/{pid}/cwd")
     except OSError:
         return None
-
-
-def _chain_item_names(item: str) -> list[str]:
-    """Names in a chain item (`exe` or `exe (comm)`): the exe and, if present, the comm."""
-    name, sep, rest = item.rpartition(" (")
-    if sep and rest.endswith(")"):
-        return [name, rest[:-1]]
-    return [item]
-
-
-def describe_program(chain: list[str]) -> str:
-    """Friendly program name for the approval popup.
-
-    A known program anywhere in the chain wins (matching exe or comm); otherwise the
-    first item from the client end that is not a shell; otherwise "desconocido"."""
-    items = [_chain_item_names(item) for item in chain]
-    for names in items:
-        for name in names:
-            if name in KNOWN_PROGRAMS:
-                return KNOWN_PROGRAMS[name]
-    for names in items:
-        if not any(name in SHELLS for name in names):
-            return names[0]
-    return UNKNOWN_PROGRAM
 
 
 def peer_credentials(sock: socket.socket) -> tuple[int, int]:

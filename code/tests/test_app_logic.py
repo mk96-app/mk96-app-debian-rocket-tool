@@ -6,6 +6,7 @@ from mk96_app_debian_rocket_tool.app import (
     ConnectionRoomService,
     PendingApproval,
     changes_sessions,
+    default_session_options,
 )
 from mk96_app_debian_rocket_tool.local_api_routes import ApiRequest, HistoryPage, RoomUnavailable
 from mk96_app_debian_rocket_tool.rest_client import AuthError, RestApiError
@@ -200,3 +201,16 @@ def test_pending_approval_abandon_after_decision_keeps_the_decision():
     pending.resolve("ALLOWED", GRANTS)
     assert pending.abandon() is False
     assert pending.result == ("ALLOWED", GRANTS)
+
+
+def test_default_session_options_snapshot_current_defaults():
+    api = {
+        "ttl_horas": 4,
+        "max_mensajes_lectura": 1000,
+        "plantillas": [{"id": "t1", "nombre": "Robot", "texto": "🤖 "}],
+        "plantilla_defecto": "t1",
+    }
+    options = default_session_options(api)
+    assert (options.ttl_hours, options.max_read, options.prefix_template) == (4, 1000, "🤖 ")
+    api["plantilla_defecto"] = "deleted-id"
+    assert default_session_options(api).prefix_template is None

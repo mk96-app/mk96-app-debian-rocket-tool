@@ -34,9 +34,11 @@ from mk96_app_debian_rocket_tool.async_utils import run_in_thread
 from mk96_app_debian_rocket_tool.chat_window import ChatWindow
 from mk96_app_debian_rocket_tool.gtk_helpers import notify_error, notify_message
 from mk96_app_debian_rocket_tool.local_api_routes import (
+    DECISION_ALLOWED,
     ApiRequest,
     ApiResponse,
     HistoryPage,
+    ApprovalRequest,
     LocalApiRoutes,
     RoomUnavailable,
 )
@@ -50,6 +52,7 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     Grant,
     LoginGuard,
     PostRateLimiter,
+    SessionOptions,
     SessionStore,
     utc_now,
 )
@@ -133,6 +136,18 @@ class ConnectionRoomService:
             return client.send_message(exposure["room_id"], text)
         except AuthError as err:
             raise RoomUnavailable("Rocket.Chat rejected the credentials") from err
+
+
+def default_session_options(api: dict) -> SessionOptions:
+    """Session options from the current `api_local` defaults (snapshot of the default
+    template's text; a dangling default id means no prefix)."""
+    default_id = api.get("plantilla_defecto")
+    template = next((t for t in api.get("plantillas", []) if t["id"] == default_id), None)
+    return SessionOptions(
+        ttl_hours=api["ttl_horas"],
+        max_read=api["max_mensajes_lectura"],
+        prefix_template=None if template is None else template["texto"],
+    )
 
 
 @dataclass
@@ -700,10 +715,17 @@ class Application:
         generation = self._api_generation
 
         def request_approval(
-            client_name: str, process_chain: list[str], exposures: list[dict]
-        ) -> tuple[str, dict[str, Grant]]:
-            pending = PendingApproval(client_name, process_chain, exposures, generation)
-            return self._request_approval(pending)
+            request: ApprovalRequest,
+        ) -> tuple[str, dict[str, Grant], SessionOptions | None]:
+            # The popup does not offer the options yet: an approval uses the current
+            # defaults, read when the owner decides.
+            pending = PendingApproval(
+                request.client_name, request.process_chain, request.exposures, generation
+            )
+            decision, grants = self._request_approval(pending)
+            if decision != DECISION_ALLOWED:
+                return decision, grants, None
+            return decision, grants, default_session_options(self._api_settings())
 
         routes = LocalApiRoutes(
             sessions,

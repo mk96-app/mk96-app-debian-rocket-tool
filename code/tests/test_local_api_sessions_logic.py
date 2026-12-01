@@ -6,6 +6,7 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     Grant,
     LoginGuard,
     PostRateLimiter,
+    SessionOptions,
     SessionStore,
     effective_grant,
     render_prefix,
@@ -30,8 +31,31 @@ def _store(clock):
     return SessionStore(clock=clock)
 
 
-def _create(store, ttl=timedelta(hours=8)):
-    return store.create("claude-code", ["bash", "claude"], {"r1": Grant("r1", True, True)}, ttl)
+def _create(store, ttl_hours=8):
+    options = SessionOptions(ttl_hours=ttl_hours, max_read=500, prefix_template=None)
+    return store.create(
+        "claude-code",
+        ["bash", "claude"],
+        "Claude Code",
+        "/home/u/proj",
+        4242,
+        {"r1": Grant("r1", True, True)},
+        options,
+    )
+
+
+@pytest.mark.parametrize("ttl_hours, max_read", [(2, 500), (8, 50), (0, 100), (8, 2000)])
+def test_session_options_reject_values_outside_options(ttl_hours, max_read):
+    with pytest.raises(ValueError):
+        SessionOptions(ttl_hours=ttl_hours, max_read=max_read, prefix_template=None)
+
+
+def test_create_uses_session_ttl():
+    store = _store(FakeClock())
+    session, _ = _create(store, ttl_hours=24)
+    assert session.expires_at == START + timedelta(hours=24)
+    assert session.options.ttl_hours == 24 and session.options.max_read == 500
+    assert (session.program, session.cwd, session.pid) == ("Claude Code", "/home/u/proj", 4242)
 
 
 def test_create_returns_token_and_stores_only_hash():
@@ -46,8 +70,8 @@ def test_create_returns_token_and_stores_only_hash():
 def test_expired_session_is_removed_and_prune_reports_removal():
     clock = FakeClock()
     store = _store(clock)
-    _, token = _create(store, ttl=timedelta(hours=1))
-    _create(store, ttl=timedelta(hours=1))
+    _, token = _create(store, ttl_hours=1)
+    _create(store, ttl_hours=1)
     assert store.prune_expired() is False
     clock.advance(hours=1, seconds=1)
     assert store.authenticate(token) is None

@@ -16,6 +16,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from mk96_app_debian_rocket_tool.config import API_READ_LIMIT_OPTIONS, API_TTL_HOURS_OPTIONS
+
 logger = logging.getLogger(__name__)
 
 LOGIN_PENDING = "PENDING"
@@ -27,6 +29,14 @@ POST_LIMIT_PER_WINDOW = 120
 POST_WINDOW_S = 60
 TOKEN_BYTES = 32
 CLIENT_NAME_RE = re.compile(r"[A-Za-z0-9 ._-]{1,32}")
+KNOWN_PROGRAMS = {
+    "claude": "Claude Code",
+    "code": "VS Code",
+    "codex": "Codex",
+    "cursor": "Cursor",
+}
+SHELLS = frozenset({"bash", "sh", "zsh", "fish", "dash"})
+UNKNOWN_PROGRAM = "desconocido"
 
 
 def utc_now() -> datetime:
@@ -44,14 +54,36 @@ class Grant:
     post: bool
 
 
+@dataclass(frozen=True, slots=True)
+class SessionOptions:
+    """What the owner chose for one session in the approval popup.
+
+    `prefix_template` is a snapshot of the template TEXT (not its id), so editing or
+    deleting the template later does not change a live session. None means no prefix."""
+
+    ttl_hours: int
+    max_read: int
+    prefix_template: str | None
+
+    def __post_init__(self) -> None:
+        if self.ttl_hours not in API_TTL_HOURS_OPTIONS:
+            raise ValueError(f"ttl_hours must be one of {API_TTL_HOURS_OPTIONS}")
+        if self.max_read not in API_READ_LIMIT_OPTIONS:
+            raise ValueError(f"max_read must be one of {API_READ_LIMIT_OPTIONS}")
+
+
 @dataclass(slots=True)
 class Session:
     session_id: str
     client_name: str
     process_chain: list[str]
+    program: str  # friendly name, see describe_program
+    cwd: str | None  # working folder of the client when it logged in; None if unreadable
+    pid: int
     token_hash: str
     expires_at: datetime
     grants: dict[str, Grant]
+    options: SessionOptions
 
 
 class SessionStore:
@@ -69,17 +101,24 @@ class SessionStore:
         self,
         client_name: str,
         process_chain: list[str],
+        program: str,
+        cwd: str | None,
+        pid: int,
         grants: dict[str, Grant],
-        ttl: timedelta,
+        options: SessionOptions,
     ) -> tuple[Session, str]:
         token = self._token_factory()
         session = Session(
             session_id=secrets.token_hex(8),
             client_name=client_name,
             process_chain=list(process_chain),
+            program=program,
+            cwd=cwd,
+            pid=pid,
             token_hash=_hash_token(token),
-            expires_at=self._clock() + ttl,
+            expires_at=self._clock() + timedelta(hours=options.ttl_hours),
             grants=dict(grants),
+            options=options,
         )
         with self._lock:
             self._sessions[session.session_id] = session
@@ -212,3 +251,27 @@ def render_prefix(template_text: str | None, client_name: str) -> str:
     if template_text is None:
         return ""
     return template_text.replace("{cliente}", client_name)
+
+
+def _chain_item_names(item: str) -> list[str]:
+    """Names in a chain item (`exe` or `exe (comm)`): the exe and, if present, the comm."""
+    name, sep, rest = item.rpartition(" (")
+    if sep and rest.endswith(")"):
+        return [name, rest[:-1]]
+    return [item]
+
+
+def describe_program(chain: list[str]) -> str:
+    """Friendly program name for the approval popup.
+
+    A known program anywhere in the chain wins (matching exe or comm); otherwise the
+    first item from the client end that is not a shell; otherwise "desconocido"."""
+    items = [_chain_item_names(item) for item in chain]
+    for names in items:
+        for name in names:
+            if name in KNOWN_PROGRAMS:
+                return KNOWN_PROGRAMS[name]
+    for names in items:
+        if not any(name in SHELLS for name in names):
+            return names[0]
+    return UNKNOWN_PROGRAM
