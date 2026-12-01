@@ -10,8 +10,10 @@ from mk96_app_debian_rocket_tool.local_api_routes import (
     HistoryPage,
     LocalApiRoutes,
     RoomUnavailable,
+    SessionRequestOptions,
     decode_page_token,
     encode_page_token,
+    parse_requested_options,
 )
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     Grant,
@@ -561,3 +563,151 @@ def test_unexpected_error_500_without_leaking_secrets(caplog):
     _assert_problem(response, 500)
     assert token not in caplog.text and "private body" not in caplog.text
     assert token not in json.dumps(response.body)
+
+
+# -- client-requested session options --------------------------------------------------
+
+TEMPLATE_SETTINGS = {
+    "plantillas": [
+        {"id": "robot-cliente", "nombre": "Robot con cliente", "texto": "🤖 [{cliente}] "},
+        {"id": "robot", "nombre": "Robot", "texto": "🤖 "},
+    ],
+    "plantilla_defecto": "robot-cliente",
+}
+NOTHING_REQUESTED = SessionRequestOptions(None, None, None, None, False)
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ({}, NOTHING_REQUESTED),
+        ({"clientName": "x", "other": 1}, NOTHING_REQUESTED),
+        ({"ttlHours": 4}, SessionRequestOptions(4, None, None, None, False)),
+        ({"pageSizeMax": 1000}, SessionRequestOptions(None, 1000, None, None, False)),
+        (
+            {"permissions": ["READ"]},
+            SessionRequestOptions(None, None, frozenset({"READ"}), None, False),
+        ),
+        (
+            {"permissions": ["POST", "READ", "POST"]},
+            SessionRequestOptions(None, None, frozenset({"READ", "POST"}), None, False),
+        ),
+        ({"permissions": []}, SessionRequestOptions(None, None, frozenset(), None, False)),
+        ({"prefixTemplateId": "robot"}, SessionRequestOptions(None, None, None, "robot", True)),
+        ({"prefixTemplateId": None}, SessionRequestOptions(None, None, None, None, True)),
+    ],
+)
+def test_parse_requested_options_valid(body, expected):
+    assert parse_requested_options(body, TEMPLATE_SETTINGS) == expected
+
+
+@pytest.mark.parametrize(
+    "body, field",
+    [
+        ({"ttlHours": 5}, "ttlHours"),
+        ({"ttlHours": True}, "ttlHours"),
+        ({"ttlHours": "4"}, "ttlHours"),
+        ({"ttlHours": 4.0}, "ttlHours"),
+        ({"ttlHours": None}, "ttlHours"),
+        ({"pageSizeMax": 200}, "pageSizeMax"),
+        ({"pageSizeMax": False}, "pageSizeMax"),
+        ({"permissions": ["DELETE"]}, "permissions"),
+        ({"permissions": "READ"}, "permissions"),
+        ({"permissions": [1]}, "permissions"),
+        ({"permissions": None}, "permissions"),
+        ({"prefixTemplateId": "nope"}, "prefixTemplateId"),
+        ({"prefixTemplateId": 3}, "prefixTemplateId"),
+    ],
+)
+def test_parse_requested_options_invalid_400_names_field(body, field):
+    env = Env()
+    env.settings.update(TEMPLATE_SETTINGS)
+    response = env.call("POST", "/v1/sessions", {"clientName": "x", **body})
+    _assert_problem(response, 400)
+    assert [error["field"] for error in response.body["errors"]] == [field]
+    assert all(error["message"] for error in response.body["errors"])
+    assert env.approval_calls == []
+    assert env.login_guard.try_begin()[0] != "PENDING"  # the guard was never taken
+
+
+def test_parse_requested_options_reports_every_invalid_field():
+    env = Env()
+    env.settings.update(TEMPLATE_SETTINGS)
+    response = env.call(
+        "POST", "/v1/sessions", {"clientName": "x", "ttlHours": 2, "pageSizeMax": 2}
+    )
+    _assert_problem(response, 400)
+    assert [error["field"] for error in response.body["errors"]] == ["ttlHours", "pageSizeMax"]
+
+
+def test_parse_requested_options_without_templates_in_settings():
+    assert parse_requested_options({"prefixTemplateId": None}, {}).template_requested
+    env = Env()  # its settings have no `plantillas` key
+    response = env.call("POST", "/v1/sessions", {"clientName": "x", "prefixTemplateId": "robot"})
+    _assert_problem(response, 400)
+    assert response.body["errors"][0]["field"] == "prefixTemplateId"
+
+
+def test_login_passes_requested_options_to_approval():
+    env = Env()
+    env.settings.update(TEMPLATE_SETTINGS)
+    body = {
+        "clientName": "x",
+        "ttlHours": 1,
+        "pageSizeMax": 100,
+        "permissions": ["READ"],
+        "prefixTemplateId": "robot",
+    }
+    assert env.call("POST", "/v1/sessions", body).status == 201
+    assert env.approval_calls[0].requested == SessionRequestOptions(
+        1, 100, frozenset({"READ"}), "robot", True
+    )
+
+
+def test_login_without_requested_options_passes_nothing_requested():
+    env = Env()
+    env.login()
+    assert env.approval_calls[0].requested == NOTHING_REQUESTED
+
+
+def test_bad_client_name_400_names_the_field():
+    response = Env().call("POST", "/v1/sessions", {"clientName": ""})
+    _assert_problem(response, 400)
+    assert [error["field"] for error in response.body["errors"]] == ["clientName"]
+
+
+def test_prefix_templates_endpoint_needs_no_token():
+    env = Env()
+    env.settings.update(TEMPLATE_SETTINGS)
+    response = env.call("GET", "/v1/prefix-templates")
+    assert response.status == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.body == {
+        "items": [
+            {"id": "robot-cliente", "name": "Robot con cliente", "text": "🤖 [{cliente}] "},
+            {"id": "robot", "name": "Robot", "text": "🤖 "},
+        ],
+        "defaultId": "robot-cliente",
+    }
+
+
+def test_prefix_templates_endpoint_empty_list_and_no_default():
+    env = Env()
+    env.settings.update({"plantillas": [], "plantilla_defecto": None})
+    body = env.call("GET", "/v1/prefix-templates").body
+    assert body == {"items": [], "defaultId": None}
+
+
+def test_prefix_templates_endpoint_wrong_method_405():
+    response = Env().call("POST", "/v1/prefix-templates", {})
+    _assert_problem(response, 405)
+    assert response.headers["allow"] == "GET"
+
+
+def test_root_describes_requestable_login_fields_and_templates_endpoint():
+    body = Env().call("GET", "/v1").body
+    text = json.dumps(body, ensure_ascii=False)
+    for name in ("ttlHours", "pageSizeMax", "permissions", "prefixTemplateId"):
+        assert name in body["loginBody"]
+    assert "/v1/prefix-templates" in text
+    assert "last word" in text

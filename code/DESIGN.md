@@ -123,7 +123,10 @@ python3 -m pytest                        # corre los tests de lógica pura
   un lock: la usan varios hilos de petición.
 - **`local_api_routes.py`** — convierte (método, ruta, cabeceras, cuerpo) en una respuesta,
   con los servicios inyectados (sesiones, copia de la config, acceso a Rocket.Chat, callback
-  de aprobación, que devuelve decisión, permisos y `SessionOptions`). Aquí viven la validación,
+  de aprobación, que devuelve decisión, permisos y `SessionOptions`). `parse_requested_options`
+  valida las opciones que el cliente pide al iniciar sesión (`SessionRequestOptions`, solo
+  rellenan la ventana; inválidas → `400` con `errors`), y `GET /v1/prefix-templates` (sin
+  token) lista las plantillas. Aquí viven la validación,
   el prefijo de la sesión y los errores
   `application/problem+json`. La tabla `ROUTES` genera `GET /v1`, la referencia para los
   clientes; un test comprueba que todas las rutas aparecen.
@@ -136,7 +139,9 @@ python3 -m pytest                        # corre los tests de lógica pura
 - **`api_approval_dialog.py`** — ventana que aparece cuando un programa local pide una
   sesión: nombre del cliente, Programa, Carpeta, Detalles (cadena de procesos y PID) y salas
   expuestas, con casillas de leer/publicar para reducir los permisos, y selectores de
-  prefijo (plantilla o "Sin prefijo"), duración y lectura máxima de esa sesión; deniega sola a los 60 s. Se abre con
+  prefijo (plantilla o "Sin prefijo"), duración y lectura máxima de esa sesión; los valores
+  iniciales salen de lo que pidió el cliente (marcados "(solicitado)") o de los de la pestaña
+  (`initial_selection`, pura); deniega sola a los 60 s. Se abre con
   `GLib.idle_add` para que reciba el foco. Solo recoge la decisión y las opciones; `app.py` las devuelve a las rutas, que crean la sesión.
 - **`local_api_window.py`** — pestaña "API local" de la ventana de Configuración: interruptor,
   duración y límite de lectura por defecto, plantillas de prefijo (lista global y plantilla por
@@ -160,7 +165,8 @@ python3 -m pytest                        # corre los tests de lógica pura
   pasa por Secret Service.
 - **API local**: `api_local` en el mismo `config.yaml` (`activa`, `ttl_horas`,
   `max_mensajes_lectura`, `plantillas` (`id`, `nombre`, `texto`), `plantilla_defecto`,
-  `salas` con `leer`/`publicar`; sin `plantillas` se crean las dos de fábrica y una lista
+  `salas` con `leer`/`publicar`; sin `plantillas` se crean las dos de fábrica (ids fijos
+  `robot-cliente` y `robot`) y una lista
   vacía se respeta); desactivada por defecto y sin salas
   expuestas. Los tokens nunca se guardan: solo el SHA-256 de cada token de sesión vive en
   memoria y las sesiones se pierden al reiniciar.

@@ -33,19 +33,12 @@ def test_default_config_is_empty():
     assert config["reuniones"] == []
 
 
-def _without_template_ids(config):
-    """Default templates get random ids, so compare configs without them."""
-    api = config["api_local"]
-    templates = [{k: v for k, v in t.items() if k != "id"} for t in api["plantillas"]]
-    return {**config, "api_local": {**api, "plantillas": templates, "plantilla_defecto": None}}
-
-
 def test_parse_config_empty_text_returns_default():
-    assert _without_template_ids(parse_config("")) == _without_template_ids(default_config())
+    assert parse_config("") == default_config()
 
 
 def test_parse_config_none_returns_default():
-    assert _without_template_ids(parse_config(None)) == _without_template_ids(default_config())
+    assert parse_config(None) == default_config()
 
 
 def test_parse_config_normalizes_servers():
@@ -279,10 +272,10 @@ def test_default_config_has_api_local_off_and_empty():
         "max_mensajes_lectura": 500,
         "salas": [],
         "plantillas": [
-            {"id": api["plantillas"][0]["id"], "nombre": "Robot con cliente", "texto": "🤖 [{cliente}] "},
-            {"id": api["plantillas"][1]["id"], "nombre": "Robot", "texto": "🤖 "},
+            {"id": "robot-cliente", "nombre": "Robot con cliente", "texto": "🤖 [{cliente}] "},
+            {"id": "robot", "nombre": "Robot", "texto": "🤖 "},
         ],
-        "plantilla_defecto": api["plantillas"][0]["id"],
+        "plantilla_defecto": "robot-cliente",
     }
 
 
@@ -377,6 +370,14 @@ def test_api_local_without_templates_gets_two_defaults_first_is_default():
     ]
     assert all(t["id"] for t in api["plantillas"])
     assert api["plantilla_defecto"] == api["plantillas"][0]["id"]
+
+
+def test_default_templates_have_fixed_ids():
+    api = normalize_api_local(None)
+    assert [t["id"] for t in api["plantillas"]] == ["robot-cliente", "robot"]
+    assert api["plantilla_defecto"] == "robot-cliente"
+    # Fresh list each time: editing one config's templates never leaks into another.
+    assert normalize_api_local(None)["plantillas"] is not api["plantillas"]
 
 
 def test_empty_template_list_stays_empty():

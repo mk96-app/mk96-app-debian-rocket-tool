@@ -82,9 +82,11 @@ def normalize_exposure(raw: dict) -> dict:
 
 
 def default_templates() -> list[dict]:
+    """Plantillas por defecto con ids fijos, para que los clientes de la API puedan
+    pedirlas por id (`prefixTemplateId`) en cualquier equipo."""
     return [
-        {"id": str(uuid.uuid4()), "nombre": "Robot con cliente", "texto": "🤖 [{cliente}] "},
-        {"id": str(uuid.uuid4()), "nombre": "Robot", "texto": "🤖 "},
+        {"id": "robot-cliente", "nombre": "Robot con cliente", "texto": "🤖 [{cliente}] "},
+        {"id": "robot", "nombre": "Robot", "texto": "🤖 "},
     ]
 
 

@@ -58,9 +58,17 @@ ROUTES: list[tuple[str, str, str, str]] = [
         "POST",
         "/v1/sessions",
         "none (owner approves in a popup)",
-        'Request a session. Body {"clientName": "..."}. Blocks until the owner decides '
+        'Request a session. Body {"clientName": "..."} plus optional requested options '
+        "(see loginBody). Blocks until the owner decides "
         f"(up to {APPROVAL_TIMEOUT_S} s). 201 {{sessionId, token, expiresAt, ttlHours, "
         "pageSizeMax, prefix, rooms}.",
+    ),
+    (
+        "GET",
+        "/v1/prefix-templates",
+        "none",
+        "Prefix templates the owner keeps, to request one by id at login. "
+        '200 {"items": [{id, name, text}], "defaultId": id or null}.',
     ),
     ("GET", "/v1/sessions/current", "token", "Session info: client name, expiry, options, rooms."),
     ("DELETE", "/v1/sessions/current", "token", "Log out (204)."),
@@ -124,6 +132,24 @@ class RoomService(Protocol):
     def post(self, exposure: dict, text: str) -> dict: ...
 
 
+@dataclass(frozen=True, slots=True)
+class SessionRequestOptions:
+    """Session options a client asked for at login. They only pre-fill the approval
+    popup; the owner has the last word. None means "not requested" (owner default).
+
+    `template_requested` tells an absent `prefixTemplateId` (False) from an explicit
+    `null` (True with `template_id` None, i.e. "no prefix, please")."""
+
+    ttl_hours: int | None
+    max_read: int | None
+    permissions: frozenset[str] | None
+    template_id: str | None
+    template_requested: bool
+
+
+NOTHING_REQUESTED = SessionRequestOptions(None, None, None, None, False)
+
+
 @dataclass(frozen=True)
 class ApprovalRequest:
     """What the owner sees in the approval popup."""
@@ -134,6 +160,7 @@ class ApprovalRequest:
     cwd: str | None
     pid: int
     exposures: list[dict]
+    requested: SessionRequestOptions = NOTHING_REQUESTED
 
 
 # Returns (decision, grants, options); options is None unless the decision is ALLOWED.
@@ -144,13 +171,19 @@ class _Problem(Exception):
     """Internal: aborts a route with a problem+json response."""
 
     def __init__(
-        self, status: int, detail: str, code: str | None = None, headers: dict | None = None
+        self,
+        status: int,
+        detail: str,
+        code: str | None = None,
+        headers: dict | None = None,
+        errors: list[dict] | None = None,
     ) -> None:
         super().__init__(detail)
         self.status = status
         self.detail = detail
         self.code = code
         self.headers = headers or {}
+        self.errors = errors  # [{"field", "message"}] for invalid body fields
 
 
 def encode_page_token(ts: str) -> str:
@@ -197,6 +230,8 @@ def _problem_response(problem: _Problem) -> ApiResponse:
     }
     if problem.code is not None:
         body["code"] = problem.code
+    if problem.errors:
+        body["errors"] = problem.errors
     headers = {**problem.headers, "content-type": PROBLEM_TYPE}
     return ApiResponse(problem.status, body, headers)
 
@@ -228,6 +263,59 @@ def _parse_object(body: bytes) -> dict:
     return data
 
 
+def _is_option(value: object, options: tuple[int, ...]) -> bool:
+    # bool is an int subclass: `true` must not pass as 1.
+    return isinstance(value, int) and not isinstance(value, bool) and value in options
+
+
+def parse_requested_options(body: dict, settings: dict) -> SessionRequestOptions:
+    """Optional session options in a login body, validated strictly against the
+    `api_local` settings snapshot: any invalid field is a 400 naming every bad field,
+    never silently corrected. Unknown fields are ignored."""
+    errors: list[dict] = []
+
+    def invalid(field: str, message: str) -> None:
+        errors.append({"field": field, "message": message})
+
+    ttl_hours = body.get("ttlHours")
+    if "ttlHours" in body and not _is_option(ttl_hours, API_TTL_HOURS_OPTIONS):
+        invalid("ttlHours", f"ttlHours must be one of {list(API_TTL_HOURS_OPTIONS)}.")
+    max_read = body.get("pageSizeMax")
+    if "pageSizeMax" in body and not _is_option(max_read, API_READ_LIMIT_OPTIONS):
+        invalid("pageSizeMax", f"pageSizeMax must be one of {list(API_READ_LIMIT_OPTIONS)}.")
+
+    permissions = None
+    if "permissions" in body:
+        raw = body["permissions"]
+        valid = (PERMISSION_READ, PERMISSION_POST)
+        if isinstance(raw, list) and all(p in valid for p in raw):
+            permissions = frozenset(raw)
+        else:
+            invalid("permissions", 'permissions must be a list of "READ" and/or "POST".')
+
+    template_requested = "prefixTemplateId" in body
+    template_id = body.get("prefixTemplateId")
+    template_ids = {t["id"] for t in settings.get("plantillas") or []}
+    if template_requested and template_id is not None and (
+        not isinstance(template_id, str) or template_id not in template_ids
+    ):
+        invalid(
+            "prefixTemplateId",
+            "prefixTemplateId must be null or the id of a template in "
+            "GET /v1/prefix-templates.",
+        )
+
+    if errors:
+        raise _Problem(400, "Some requested session options are not valid.", errors=errors)
+    return SessionRequestOptions(
+        ttl_hours=ttl_hours,
+        max_read=max_read,
+        permissions=permissions,
+        template_id=template_id,
+        template_requested=template_requested,
+    )
+
+
 def _has_effective_grant(grants: dict[str, Grant], exposures: list[dict]) -> bool:
     return any(effective_grant(grants.get(e["id"]), e) is not None for e in exposures)
 
@@ -257,6 +345,7 @@ class LocalApiRoutes:
         self._handlers: dict[tuple[str, str], Callable[[ApiRequest, str], ApiResponse]] = {
             ("GET", "/v1"): self._describe,
             ("POST", "/v1/sessions"): self._login,
+            ("GET", "/v1/prefix-templates"): self._prefix_templates,
             ("GET", "/v1/sessions/current"): self._session_info,
             ("DELETE", "/v1/sessions/current"): self._logout,
             ("GET", "/v1/rooms"): self._list_rooms,
@@ -362,13 +451,37 @@ class LocalApiRoutes:
                 ],
                 "login": [
                     'POST /v1/sessions with {"clientName": "..."} (letters, digits, space, '
-                    "'.', '-', '_', max 32 chars).",
+                    "'.', '-', '_', max 32 chars) and, optionally, the session options you "
+                    "would like (see loginBody).",
                     "The owner sees a popup with the name, the calling process chain and the "
                     "exposed rooms, and can narrow the permissions. Do not use a short timeout: "
                     f"the request waits up to {APPROVAL_TIMEOUT_S} s for the decision.",
                     "On approval you get a token: send it as 'Authorization: Bearer <token>'.",
                     "There is no refresh: when the token expires, log in again.",
                 ],
+                "loginBody": {
+                    "clientName": "Required. Name shown to the owner.",
+                    "ttlHours": (
+                        f"Optional. Requested duration, one of {list(API_TTL_HOURS_OPTIONS)}."
+                    ),
+                    "pageSizeMax": (
+                        "Optional. Requested read limit, one of "
+                        f"{list(API_READ_LIMIT_OPTIONS)}."
+                    ),
+                    "permissions": (
+                        'Optional. Subset of ["READ", "POST"], requested for every exposed '
+                        "room (never more than each room allows); [] requests none."
+                    ),
+                    "prefixTemplateId": (
+                        "Optional. Id from GET /v1/prefix-templates, or null for no prefix."
+                    ),
+                    "notes": (
+                        "Requested options only pre-fill the approval popup: the owner has "
+                        "the last word and may change any of them. Missing fields use the "
+                        "owner's defaults. An invalid value answers 400 with "
+                        "errors: [{field, message}]."
+                    ),
+                },
                 "permissions": {
                     PERMISSION_READ: "Read the room history.",
                     PERMISSION_POST: "Post messages in the room.",
@@ -380,8 +493,9 @@ class LocalApiRoutes:
                 "sessionOptions": (
                     "The session duration (ttlHours), the read limit (pageSizeMax) and the "
                     "prefix prepended to every posted text are chosen by the owner per "
-                    "session in the approval popup and reported in the session (login "
-                    "response and GET /v1/sessions/current); prefix is null when none."
+                    "session in the approval popup (a client may request them, see "
+                    "loginBody) and reported in the session (login response and "
+                    "GET /v1/sessions/current); prefix is null when none."
                 ),
                 "limits": {
                     "ttlHoursOptions": list(API_TTL_HOURS_OPTIONS),
@@ -399,8 +513,12 @@ class LocalApiRoutes:
                 ],
                 "examples": [
                     f"{base}/v1",
+                    f"{base}/v1/prefix-templates",
                     f"{base}/v1/sessions -H 'Content-Type: application/json' "
                     '-d \'{"clientName": "my-tool"}\'',
+                    f"{base}/v1/sessions -H 'Content-Type: application/json' "
+                    '-d \'{"clientName": "my-tool", "ttlHours": 1, "permissions": ["READ"], '
+                    '"prefixTemplateId": "robot"}\'',
                     f"{base}/v1/rooms -H 'Authorization: Bearer <token>'",
                     f"{base}/v1/rooms/<roomId>/messages?pageSize=50 "
                     "-H 'Authorization: Bearer <token>'",
@@ -417,9 +535,9 @@ class LocalApiRoutes:
         data = _parse_object(request.body)
         client_name = sanitize_client_name(data.get("clientName"))
         if client_name is None:
-            raise _Problem(
-                400, "clientName must be 1-32 letters, digits, spaces, '.', '-' or '_'."
-            )
+            message = "clientName must be 1-32 letters, digits, spaces, '.', '-' or '_'."
+            raise _Problem(400, message, errors=[{"field": "clientName", "message": message}])
+        requested = parse_requested_options(data, settings)
         exposures = [
             dict(e) for e in settings["salas"] if e["leer"] is True or e["publicar"] is True
         ]
@@ -442,6 +560,7 @@ class LocalApiRoutes:
             cwd=request.process_cwd,
             pid=request.peer_pid,
             exposures=exposures,
+            requested=requested,
         )
         approved = False
         try:
@@ -478,6 +597,14 @@ class LocalApiRoutes:
                 "rooms": self._room_items(session),
             },
         )
+
+    def _prefix_templates(self, request: ApiRequest, _room_id: str) -> ApiResponse:
+        settings = self._get_settings()
+        items = [
+            {"id": t["id"], "name": t["nombre"], "text": t["texto"]}
+            for t in settings.get("plantillas") or []
+        ]
+        return _json(200, {"items": items, "defaultId": settings.get("plantilla_defecto")})
 
     def _session_info(self, request: ApiRequest, _room_id: str) -> ApiResponse:
         session = self._authenticate(request)

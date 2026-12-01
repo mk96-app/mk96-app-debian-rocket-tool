@@ -7,7 +7,13 @@ from mk96_app_debian_rocket_tool.app import (
     PendingApproval,
     changes_sessions,
 )
-from mk96_app_debian_rocket_tool.local_api_routes import ApiRequest, ApprovalRequest, HistoryPage, RoomUnavailable
+from mk96_app_debian_rocket_tool.local_api_routes import (
+    ApiRequest,
+    ApprovalRequest,
+    HistoryPage,
+    RoomUnavailable,
+    SessionRequestOptions,
+)
 from mk96_app_debian_rocket_tool.local_api_sessions import SessionOptions
 from mk96_app_debian_rocket_tool.rest_client import AuthError, RestApiError
 
@@ -135,13 +141,37 @@ OPTIONS = SessionOptions(ttl_hours=4, max_read=500, prefix_template="R ")
 
 class RecordingDialog:
     def __init__(self, request, templates, default_template_id, ttl, max_read, on_done):
+        self.request = request
+        self.templates = templates
+        self.default_template_id = default_template_id
+        self.ttl = ttl
+        self.max_read = max_read
         self.on_done = on_done
         RecordingDialog.created.append(self)
 
 
-def _pending(generation=1):
-    request = ApprovalRequest("cli", ["curl"], "curl", "/home/u/p", 42, [EXPOSURE])
-    return PendingApproval(request, generation, {})
+REQUESTED = SessionRequestOptions(1, 1000, frozenset({"READ"}), "robot", True)
+API_SETTINGS = {
+    "activa": True,
+    "ttl_horas": 24,
+    "max_mensajes_lectura": 100,
+    "salas": [EXPOSURE],
+    "plantillas": [{"id": "robot", "nombre": "Robot", "texto": "R "}],
+    "plantilla_defecto": "robot",
+}
+
+
+def _pending(generation=1, api_settings=None, requested=None):
+    request = ApprovalRequest(
+        "cli",
+        ["curl"],
+        "curl",
+        "/home/u/p",
+        42,
+        [EXPOSURE],
+        requested or SessionRequestOptions(None, None, None, None, False),
+    )
+    return PendingApproval(request, generation, api_settings or {})
 
 
 def _app(generation=1):
@@ -168,6 +198,19 @@ def test_open_approval_dialog_current_generation_opens_and_resolves_with_decisio
     recording_dialog.created[0].on_done("ALLOWED", GRANTS, OPTIONS)
     assert pending.decided.is_set() and pending.result == ("ALLOWED", GRANTS, OPTIONS)
     assert application._pending_approval is None
+
+
+def test_open_approval_dialog_passes_snapshot_defaults_and_requested_options(
+    recording_dialog,
+):
+    application = _app()
+    pending = _pending(api_settings=API_SETTINGS, requested=REQUESTED)
+    application._open_approval_dialog(pending)
+    dialog = recording_dialog.created[0]
+    assert dialog.templates == API_SETTINGS["plantillas"]
+    assert dialog.default_template_id == "robot"
+    assert (dialog.ttl, dialog.max_read) == (24, 100)
+    assert dialog.request.requested == REQUESTED
 
 
 def test_open_approval_dialog_after_api_stopped_denies_without_opening(recording_dialog):
@@ -205,10 +248,16 @@ def test_pending_approval_abandon_after_decision_keeps_the_decision():
     assert pending.result == ("ALLOWED", GRANTS, OPTIONS)
 
 
-def test_pending_approval_timeout_returns_no_options(monkeypatch):
+def test_pending_approval_timeout_returns_no_options_and_schedules_close(monkeypatch):
+    scheduled = []
     monkeypatch.setattr(app_module, "APPROVAL_WAIT_S", 0)
-    monkeypatch.setattr(app_module.GLib, "idle_add", lambda *_args: None)
+    monkeypatch.setattr(app_module.GLib, "idle_add", lambda *args: scheduled.append(args))
     application = _app()
     application._api_settings = lambda: {}
     request = _pending().request
     assert application._request_approval(request, 1) == ("TIMEOUT", {}, None)
+    callbacks = [args[0] for args in scheduled]
+    assert callbacks == [application._open_approval_dialog, application._close_abandoned_approval]
+    pending = scheduled[1][1]
+    assert isinstance(pending, PendingApproval) and pending.abandoned
+    assert pending.request is request

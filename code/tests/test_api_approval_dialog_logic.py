@@ -2,9 +2,11 @@ import pytest
 
 from mk96_app_debian_rocket_tool.api_approval_dialog import (
     grants_from_selection,
+    initial_selection,
     options_from_selection,
     short_path,
 )
+from mk96_app_debian_rocket_tool.local_api_routes import SessionRequestOptions
 from mk96_app_debian_rocket_tool.local_api_sessions import Grant
 
 
@@ -68,14 +70,85 @@ TEMPLATES = [{"id": "t1", "nombre": "Robot", "texto": "🤖 [{cliente}] "}]
 
 
 def test_options_from_selection_snapshots_template_text():
-    options = options_from_selection("t1", TEMPLATES, 4, 500)
+    templates = [dict(t) for t in TEMPLATES]  # local copy: mutated below
+    options = options_from_selection("t1", templates, 4, 500)
     assert (options.ttl_hours, options.max_read) == (4, 500)
     assert options.prefix_template == "🤖 [{cliente}] "
-    TEMPLATES[0]["texto"] = "changed"
+    templates[0]["texto"] = "changed"
     assert options.prefix_template == "🤖 [{cliente}] "
-    TEMPLATES[0]["texto"] = "🤖 [{cliente}] "
 
 
 @pytest.mark.parametrize("template_id", [None, "gone"])
 def test_options_from_selection_no_prefix(template_id):
     assert options_from_selection(template_id, TEMPLATES, 8, 100).prefix_template is None
+
+
+# -- initial values of the popup (requested by the client or owner defaults) ------------
+
+DEFAULTS = {"template_id": "t1", "ttl_hours": 8, "max_read": 500}
+TEMPLATE_IDS = ["t1", "t2"]
+NOTHING = SessionRequestOptions(None, None, None, None, False)
+NOTHING_FLAGGED = {"template": False, "ttl_hours": False, "max_read": False, "permissions": False}
+
+
+def _initial(exposures, requested):
+    return initial_selection(exposures, requested, DEFAULTS, TEMPLATE_IDS)
+
+
+def test_initial_selection_without_request_uses_owner_defaults_and_allowed_ticks():
+    exposures = [_exposure("a", True, True), _exposure("b", True, False)]
+    result = _initial(exposures, NOTHING)
+    assert result == {
+        "checks": {"a": (True, True), "b": (True, False)},
+        "template_id": "t1",
+        "ttl_hours": 8,
+        "max_read": 500,
+        "requested": NOTHING_FLAGGED,
+    }
+
+
+def test_initial_selection_requested_read_only_leaves_post_unticked():
+    requested = SessionRequestOptions(None, None, frozenset({"READ"}), None, False)
+    result = _initial([_exposure("a", True, True)], requested)
+    assert result["checks"] == {"a": (True, False)}
+    assert result["requested"] == {**NOTHING_FLAGGED, "permissions": True}
+
+
+def test_initial_selection_requested_post_on_read_only_room_is_not_ticked():
+    requested = SessionRequestOptions(None, None, frozenset({"POST"}), None, False)
+    result = _initial([_exposure("a", True, False)], requested)
+    assert result["checks"] == {"a": (False, False)}
+
+
+def test_initial_selection_requested_empty_permissions_ticks_nothing():
+    requested = SessionRequestOptions(None, None, frozenset(), None, False)
+    result = _initial([_exposure("a", True, True)], requested)
+    assert result["checks"] == {"a": (False, False)}
+    assert result["requested"]["permissions"] is True
+
+
+def test_initial_selection_requested_values_replace_defaults_and_are_flagged():
+    requested = SessionRequestOptions(1, 1000, None, "t2", True)
+    result = _initial([_exposure("a", True, True)], requested)
+    assert (result["template_id"], result["ttl_hours"], result["max_read"]) == ("t2", 1, 1000)
+    assert result["requested"] == {
+        "template": True,
+        "ttl_hours": True,
+        "max_read": True,
+        "permissions": False,
+    }
+
+
+def test_initial_selection_requested_no_prefix_is_flagged():
+    requested = SessionRequestOptions(None, None, None, None, True)
+    result = _initial([_exposure("a", True, True)], requested)
+    assert result["template_id"] is None
+    assert result["requested"]["template"] is True
+
+
+def test_initial_selection_requested_template_deleted_meanwhile_falls_back_to_default():
+    # Validated at login, but the owner may delete it before the popup opens.
+    requested = SessionRequestOptions(None, None, None, "gone", True)
+    result = _initial([_exposure("a", True, True)], requested)
+    assert result["template_id"] == "t1"
+    assert result["requested"]["template"] is False

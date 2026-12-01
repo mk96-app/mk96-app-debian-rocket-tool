@@ -6,16 +6,21 @@ It only collects the decision; creating the session is up to whoever opens it.
 """
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk
+from gi.repository import GLib, Gtk, Pango
 
 from mk96_app_debian_rocket_tool.config import API_READ_LIMIT_OPTIONS, API_TTL_HOURS_OPTIONS
-from mk96_app_debian_rocket_tool.local_api_routes import ApprovalRequest
+from mk96_app_debian_rocket_tool.local_api_routes import (
+    PERMISSION_POST,
+    PERMISSION_READ,
+    ApprovalRequest,
+    SessionRequestOptions,
+)
 from mk96_app_debian_rocket_tool.local_api_sessions import Grant, SessionOptions
 
 logger = logging.getLogger(__name__)
@@ -28,6 +33,8 @@ CHAIN_SEPARATOR = " ← "
 UNKNOWN_PROCESS = "desconocido"
 UNKNOWN_FOLDER = "desconocida"
 NO_PREFIX_LABEL = "Sin prefijo"
+REQUESTED_MARK = "(solicitado)"
+TEMPLATE_MAX_CHARS = 40  # the template combo ellipsizes past this, so it never widens the dialog
 
 
 def grants_from_selection(
@@ -43,6 +50,45 @@ def grants_from_selection(
         if read or post:
             grants[exposure["id"]] = Grant(exposure["id"], read, post)
     return grants
+
+
+def initial_selection(
+    exposures: list[dict],
+    requested: SessionRequestOptions,
+    defaults: dict,
+    template_ids: Collection[str],
+) -> dict:
+    """Initial values of the popup: what the client requested, else the owner's
+    defaults (`defaults`: "template_id", "ttl_hours", "max_read").
+
+    Returns "checks" ({exposure id: (read, post)}), "template_id", "ttl_hours",
+    "max_read" and "requested" ({"template", "ttl_hours", "max_read", "permissions":
+    bool}) telling which values came from the request, to mark them in the popup.
+    Requested permissions apply to every room, clipped to what it allows; without them
+    every allowed permission starts ticked. A requested template that is no longer in
+    `template_ids` (deleted after the login was validated) falls back to the default."""
+    perms = requested.permissions
+    checks = {}
+    for exposure in exposures:
+        read, post = bool(exposure["leer"]), bool(exposure["publicar"])
+        if perms is not None:
+            read, post = read and PERMISSION_READ in perms, post and PERMISSION_POST in perms
+        checks[exposure["id"]] = (read, post)
+    template_flag = requested.template_requested and (
+        requested.template_id is None or requested.template_id in template_ids
+    )
+    return {
+        "checks": checks,
+        "template_id": requested.template_id if template_flag else defaults["template_id"],
+        "ttl_hours": defaults["ttl_hours"] if requested.ttl_hours is None else requested.ttl_hours,
+        "max_read": defaults["max_read"] if requested.max_read is None else requested.max_read,
+        "requested": {
+            "template": template_flag,
+            "ttl_hours": requested.ttl_hours is not None,
+            "max_read": requested.max_read is not None,
+            "permissions": perms is not None,
+        },
+    }
 
 
 def short_path(path: str | None, home: str) -> str:
@@ -83,7 +129,8 @@ class ApprovalDialog(Gtk.Dialog):
         """`on_done(decision, grants, options)` is called exactly once: "ALLOWED" with the
         chosen grants and session options, or "DENIED" (button or window X) / "TIMEOUT"
         with no grants and no options. `templates` is the current list (never cached by
-        id across config reloads); the defaults preselect the combos."""
+        id across config reloads); the combos start at the options the client requested
+        (`request.requested`, marked "(solicitado)") or else at the owner's defaults."""
         super().__init__(title="Solicitud de acceso a la API local", modal=False)
         self._exposures = request.exposures
         self._templates = list(templates)
@@ -94,7 +141,9 @@ class ApprovalDialog(Gtk.Dialog):
         self._checks: dict[str, tuple[Gtk.CheckButton, Gtk.CheckButton]] = {}
 
         self.set_keep_above(True)
-        self.set_default_size(480, 1)
+        # Height -1: natural height, so the room list shows several rows (with 1 it
+        # shrank to its minimum, a single row).
+        self.set_default_size(480, -1)
 
         box = self.get_content_area()
         box.set_spacing(8)
@@ -113,21 +162,56 @@ class ApprovalDialog(Gtk.Dialog):
         expander.add(self._label(GLib.markup_escape_text(f"{chain} · PID {request.pid}")))
         box.pack_start(expander, False, False, 0)
 
+        initial = initial_selection(
+            self._exposures,
+            request.requested,
+            {
+                "template_id": default_template_id,
+                "ttl_hours": default_ttl_hours,
+                "max_read": default_max_read,
+            },
+            [t["id"] for t in self._templates],
+        )
+        marked = initial["requested"]
+
+        # The header sits outside the scrolled area so it stays visible; size groups keep
+        # its "Leer" / "Publicar" columns aligned with the checkboxes below.
+        read_column = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+        post_column = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+        header = Gtk.Grid(column_spacing=12)
+        rooms_title = "<b>Salas</b>"
+        if marked["permissions"]:
+            rooms_title += f" <small>{REQUESTED_MARK}</small>"
+        header_name = self._label(rooms_title)
+        header_name.set_hexpand(True)
+        header_read = self._label("<b>Leer</b>")
+        header_post = self._label("<b>Publicar</b>")
+        for column_title in (header_read, header_post):
+            column_title.set_xalign(0.5)
+        header.attach(header_name, 0, 0, 1, 1)
+        header.attach(header_read, 1, 0, 1, 1)
+        header.attach(header_post, 2, 0, 1, 1)
+        read_column.add_widget(header_read)
+        post_column.add_widget(header_post)
+        box.pack_start(header, False, False, 0)
+
         grid = Gtk.Grid(column_spacing=12, row_spacing=4)
-        grid.attach(self._label("<b>Salas</b>"), 0, 0, 1, 1)
-        grid.attach(self._label("<b>Leer</b>"), 1, 0, 1, 1)
-        grid.attach(self._label("<b>Publicar</b>"), 2, 0, 1, 1)
-        for row, exposure in enumerate(self._exposures, start=1):
+        for row, exposure in enumerate(self._exposures):
             name = Gtk.Label(label=exposure["nombre"], xalign=0)
             name.set_hexpand(True)
             read = Gtk.CheckButton()
             post = Gtk.CheckButton()
-            for check, allowed in ((read, exposure["leer"]), (post, exposure["publicar"])):
-                check.set_active(bool(allowed))
-                check.set_sensitive(bool(allowed))
+            ticked = initial["checks"][exposure["id"]]
+            allowed = (exposure["leer"], exposure["publicar"])
+            for check, on, ok in zip((read, post), ticked, allowed):
+                check.set_halign(Gtk.Align.CENTER)
+                check.set_active(on)
+                check.set_sensitive(bool(ok))
             grid.attach(name, 0, row, 1, 1)
             grid.attach(read, 1, row, 1, 1)
             grid.attach(post, 2, row, 1, 1)
+            read_column.add_widget(read)
+            post_column.add_widget(post)
             self._checks[exposure["id"]] = (read, post)
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -141,19 +225,24 @@ class ApprovalDialog(Gtk.Dialog):
         for template in self._templates:
             self._prefix_combo.append_text(f'{template["nombre"]} — {template["texto"]}')
         self._prefix_combo.append_text(NO_PREFIX_LABEL)
+        # Long template texts are ellipsized (full text in the tooltip) instead of
+        # widening the dialog.
+        for cell in self._prefix_combo.get_cells():
+            cell.set_property("ellipsize", Pango.EllipsizeMode.END)
+            cell.set_property("max-width-chars", TEMPLATE_MAX_CHARS)
+        self._prefix_combo.connect("changed", self._on_prefix_changed)
         ids = [t["id"] for t in self._templates]
-        self._prefix_combo.set_active(
-            ids.index(default_template_id) if default_template_id in ids else len(ids)
-        )
+        template_id = initial["template_id"]
+        self._prefix_combo.set_active(ids.index(template_id) if template_id in ids else len(ids))
         self._ttl_combo = self._number_combo(
-            API_TTL_HOURS_OPTIONS, default_ttl_hours, lambda hours: f"{hours} h"
+            API_TTL_HOURS_OPTIONS, initial["ttl_hours"], lambda hours: f"{hours} h"
         )
         self._read_combo = self._number_combo(
-            API_READ_LIMIT_OPTIONS, default_max_read, lambda n: f"{n} mensajes"
+            API_READ_LIMIT_OPTIONS, initial["max_read"], lambda n: f"{n} mensajes"
         )
-        self._add_row(options, 0, "Prefijo:", self._prefix_combo)
-        self._add_row(options, 1, "Duración:", self._ttl_combo)
-        self._add_row(options, 2, "Lectura máxima:", self._read_combo)
+        self._add_row(options, 0, "Prefijo:", self._prefix_combo, marked["template"])
+        self._add_row(options, 1, "Duración:", self._ttl_combo, marked["ttl_hours"])
+        self._add_row(options, 2, "Lectura máxima:", self._read_combo, marked["max_read"])
         box.pack_start(options, False, False, 0)
 
         self._countdown_label = Gtk.Label(xalign=0)
@@ -171,10 +260,22 @@ class ApprovalDialog(Gtk.Dialog):
         self.present()
 
     @staticmethod
-    def _add_row(grid: Gtk.Grid, row: int, title: str, widget: Gtk.Widget) -> None:
+    def _add_row(
+        grid: Gtk.Grid, row: int, title: str, widget: Gtk.Widget, requested: bool = False
+    ) -> None:
         grid.attach(Gtk.Label(label=title, xalign=0), 0, row, 1, 1)
         widget.set_hexpand(True)
         grid.attach(widget, 1, row, 1, 1)
+        if requested:
+            mark = Gtk.Label(xalign=0)
+            mark.set_markup(f"<small>{REQUESTED_MARK}</small>")
+            mark.set_tooltip_text("Valor pedido por el cliente; puedes cambiarlo.")
+            grid.attach(mark, 2, row, 1, 1)
+
+    def _on_prefix_changed(self, combo: Gtk.ComboBoxText) -> None:
+        index = combo.get_active()
+        text = self._templates[index]["texto"] if 0 <= index < len(self._templates) else None
+        combo.set_tooltip_text(text)
 
     @staticmethod
     def _number_combo(values: tuple[int, ...], current: int, fmt) -> Gtk.ComboBoxText:

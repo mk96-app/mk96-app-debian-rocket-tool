@@ -233,6 +233,43 @@ curl --unix-socket "$S" -X DELETE http://local/v1/sessions/current \
 `clientName` admite de 1 a 32 letras, dígitos, espacios, `.`, `-` o `_`. Los errores usan
 `application/problem+json`.
 
+### Opciones que el cliente puede pedir al iniciar sesión
+
+El cuerpo de `POST /v1/sessions` acepta, además de `clientName`, estos campos opcionales.
+Solo **rellenan de antemano** la ventana de aprobación, donde aparecen marcados con
+"(solicitado)": **el dueño tiene la última palabra** y puede cambiar cualquiera antes de
+permitir. Si falta un campo, se usa el valor por defecto de la pestaña **API local**.
+
+| Campo | Valores | Qué pide |
+|---|---|---|
+| `ttlHours` | `1`, `4`, `8` o `24` (número entero) | Duración de la sesión |
+| `pageSizeMax` | `100`, `500` o `1000` (número entero) | Lectura máxima de la sesión |
+| `permissions` | Lista con `"READ"` y/o `"POST"`; `[]` = ninguno | Permisos marcados al inicio en **todas** las salas expuestas (nunca más de lo que permite cada sala) |
+| `prefixTemplateId` | Id de `GET /v1/prefix-templates`, o `null` = sin prefijo | Plantilla de prefijo |
+
+Un valor no válido (fuera de las opciones, tipo incorrecto, `true` como número, permiso
+desconocido o id de plantilla que no existe) responde `400` sin abrir la ventana; el cuerpo
+`problem+json` incluye `errors: [{"field": ..., "message": ...}]` con cada campo erróneo.
+No se pueden pedir salas concretas.
+
+```
+curl --unix-socket "$S" http://local/v1/sessions -H 'Content-Type: application/json' \
+  -d '{"clientName": "my-tool", "ttlHours": 1, "permissions": ["READ"], "prefixTemplateId": "robot"}'
+```
+
+`GET /v1/prefix-templates` (sin token) lista las plantillas de prefijo y la que está por
+defecto (`defaultId`, `null` si no hay):
+
+```
+curl --unix-socket "$S" http://local/v1/prefix-templates
+# -> {"items": [{"id": "robot-cliente", "name": "Robot con cliente", "text": "🤖 [{cliente}] "},
+#               {"id": "robot", "name": "Robot", "text": "🤖 "}],
+#     "defaultId": "robot-cliente"}
+```
+
+Las dos plantillas de fábrica tienen ids fijos: `robot-cliente` ("Robot con cliente") y
+`robot` ("Robot"). Las que crees tú reciben un id aleatorio.
+
 ### Permisos, opciones por sesión y prefijo
 
 - La ventana de aprobación muestra el nombre del cliente, el **Programa** que llama (nombre
@@ -244,12 +281,13 @@ curl --unix-socket "$S" -X DELETE http://local/v1/sessions/current \
   permitir. Una sesión nunca recibe más de lo que permiten los ajustes, y los cambios en los
   ajustes se aplican a las sesiones abiertas.
 - En la misma ventana eliges, **para esa sesión**, el prefijo, la duración (1 / 4 / 8 / 24 h)
-  y la lectura máxima (100 / 500 / 1000). Los valores de la pestaña son solo los que aparecen
-  preseleccionados.
+  y la lectura máxima (100 / 500 / 1000). Aparecen preseleccionados los que pidió el cliente
+  (ver arriba) o, si no pidió nada, los de la pestaña.
 - **Plantillas de prefijo**: en la pestaña **API local** mantienes una lista global de
   plantillas (nombre y texto) y marcas una por defecto. En el texto, `{cliente}` se sustituye
   por el nombre del cliente; cualquier otra llave se publica tal cual. Por defecto existen
-  "Robot con cliente" (`🤖 [{cliente}] `, la plantilla por defecto) y "Robot" (`🤖 `). En la
+  "Robot con cliente" (`🤖 [{cliente}] `, id `robot-cliente`, la plantilla por defecto) y
+"Robot" (`🤖 `, id `robot`). En la
   ventana de aprobación eliges una plantilla o **Sin prefijo**; si no hay plantillas, los
   mensajes salen sin prefijo.
 - El texto de la plantilla se copia a la sesión al aprobarla: editar o borrar la plantilla
