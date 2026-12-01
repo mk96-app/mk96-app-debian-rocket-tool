@@ -133,7 +133,7 @@ GRANTS = {"exp-1": "grant"}
 
 
 class RecordingDialog:
-    def __init__(self, client_name, process_chain, exposures, on_done):
+    def __init__(self, request, templates, default_template_id, ttl, max_read, on_done):
         self.on_done = on_done
         RecordingDialog.created.append(self)
 

@@ -166,6 +166,9 @@ class PendingApproval:
     lock: threading.Lock = field(default_factory=threading.Lock)
     decided: threading.Event = field(default_factory=threading.Event)
     result: tuple[str, dict[str, Grant]] = (DECISION_TIMEOUT, {})
+    request: ApprovalRequest | None = None
+    api_settings: dict = field(default_factory=dict)  # `api_local` snapshot at request time
+    options: SessionOptions | None = None  # chosen in the dialog; set with the decision
     abandoned: bool = False
     dialog: ApprovalDialog | None = None  # main thread only
     dialog_done: bool = False  # main thread only: the dialog already called on_done
@@ -717,15 +720,20 @@ class Application:
         def request_approval(
             request: ApprovalRequest,
         ) -> tuple[str, dict[str, Grant], SessionOptions | None]:
-            # The popup does not offer the options yet: an approval uses the current
-            # defaults, read when the owner decides.
+            # The popup returns the chosen options; the current defaults are the fallback.
+            settings = self._api_settings()
             pending = PendingApproval(
-                request.client_name, request.process_chain, request.exposures, generation
+                request.client_name,
+                request.process_chain,
+                request.exposures,
+                generation,
+                request=request,
+                api_settings=settings,
             )
             decision, grants = self._request_approval(pending)
             if decision != DECISION_ALLOWED:
                 return decision, grants, None
-            return decision, grants, default_session_options(self._api_settings())
+            return decision, grants, pending.options or default_session_options(settings)
 
         routes = LocalApiRoutes(
             sessions,
@@ -836,15 +844,24 @@ class Application:
             pending.resolve(DECISION_DENIED, {})
             return GLib.SOURCE_REMOVE
 
-        def on_done(decision: str, grants: dict[str, Grant]) -> None:
+        def on_done(
+            decision: str, grants: dict[str, Grant], options: SessionOptions | None = None
+        ) -> None:
             pending.dialog_done = True
+            pending.options = options
             if self._pending_approval is pending:
                 self._pending_approval = None
             pending.resolve(decision, grants)
 
         try:
+            api = pending.api_settings
             pending.dialog = ApprovalDialog(
-                pending.client_name, pending.process_chain, pending.exposures, on_done
+                pending.request,
+                api.get("plantillas", []),
+                api.get("plantilla_defecto"),
+                api.get("ttl_horas"),
+                api.get("max_mensajes_lectura"),
+                on_done,
             )
         except Exception:  # noqa: BLE001 - idle callback: nobody else would see it
             log.exception("Local API approval dialog could not be opened; denying the login")
