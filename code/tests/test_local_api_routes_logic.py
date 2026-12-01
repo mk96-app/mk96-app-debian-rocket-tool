@@ -479,7 +479,7 @@ def test_post_prefix_keeps_other_braces_literal():
     assert env.rooms.posted == [("r1", "{x} [bot] { hola")]
 
 
-def test_post_prepends_marker_and_allows_broadcast_mentions():
+def test_post_prepends_prefix_and_allows_broadcast_mentions():
     env = Env()
     token = env.login()
     response = env.call("POST", "/v1/rooms/r1/messages", {"text": "@all PR #42"}, token=token)
@@ -490,6 +490,14 @@ def test_post_prepends_marker_and_allows_broadcast_mentions():
         "ts": "2026-11-30T12:00:00.000Z",
         "text": "🤖 [claude-code] @all PR #42",
     }
+
+
+@pytest.mark.parametrize("size", ["²", "٣", "0", "-1", "x"])
+def test_page_size_non_ascii_or_invalid_digits_400(size):
+    env = Env()
+    token = env.login()
+    response = env.call("GET", f"/v1/rooms/r1/messages?pageSize={size}", token=token)
+    _assert_problem(response, 400)
 
 
 @pytest.mark.parametrize("body", [{"text": ""}, {"text": "   "}, {}, {"text": 5}])

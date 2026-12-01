@@ -97,7 +97,10 @@ def normalize_template(raw: object) -> dict | None:
     nombre, texto = raw.get("nombre"), raw.get("texto")
     if not isinstance(nombre, str) or not isinstance(texto, str):
         return None
-    return {"id": raw.get("id") or str(uuid.uuid4()), "nombre": nombre, "texto": texto}
+    template_id = raw.get("id")
+    if not isinstance(template_id, str) or not template_id:
+        template_id = str(uuid.uuid4())
+    return {"id": template_id, "nombre": nombre, "texto": texto}
 
 
 def normalize_api_local(raw: dict | None) -> dict:
@@ -105,10 +108,16 @@ def normalize_api_local(raw: dict | None) -> dict:
     raw = raw or {}
     ttl = raw.get("ttl_horas")
     limit = raw.get("max_mensajes_lectura")
-    if "plantillas" in raw and raw["plantillas"] is not None:
-        templates = [t for t in map(normalize_template, raw["plantillas"] or []) if t]
+    if isinstance(raw.get("plantillas"), list):
+        templates = []
+        seen: set[str] = set()
+        for template in filter(None, map(normalize_template, raw["plantillas"])):
+            if template["id"] in seen:
+                template["id"] = str(uuid.uuid4())  # later duplicate gets a fresh id
+            seen.add(template["id"])
+            templates.append(template)
         default_id = raw.get("plantilla_defecto")
-        if default_id not in {t["id"] for t in templates}:
+        if not isinstance(default_id, str) or default_id not in seen:
             default_id = None
     else:
         templates = default_templates()

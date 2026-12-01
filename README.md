@@ -250,6 +250,8 @@ permitir. Si falta un campo, se usa el valor por defecto de la pestaña **API lo
 Un valor no válido (fuera de las opciones, tipo incorrecto, `true` como número, permiso
 desconocido o id de plantilla que no existe) responde `400` sin abrir la ventana; el cuerpo
 `problem+json` incluye `errors: [{"field": ..., "message": ...}]` con cada campo erróneo.
+Un `null` explícito en `ttlHours`, `pageSizeMax` o `permissions` también es un `400` (omite
+el campo para usar el valor por defecto); solo `prefixTemplateId: null` es válido (= sin prefijo).
 No se pueden pedir salas concretas.
 
 ```

@@ -453,8 +453,10 @@ class LocalApiRoutes:
                     'POST /v1/sessions with {"clientName": "..."} (letters, digits, space, '
                     "'.', '-', '_', max 32 chars) and, optionally, the session options you "
                     "would like (see loginBody).",
-                    "The owner sees a popup with the name, the calling process chain and the "
-                    "exposed rooms, and can narrow the permissions. Do not use a short timeout: "
+                    "The owner sees a popup with the client name, program, working folder, "
+                    "process details and exposed rooms, and chooses the permissions, prefix "
+                    "template, duration and read limit (requested values only pre-fill it). "
+                    "Do not use a short timeout: "
                     f"the request waits up to {APPROVAL_TIMEOUT_S} s for the decision.",
                     "On approval you get a token: send it as 'Authorization: Bearer <token>'.",
                     "There is no refresh: when the token expires, log in again.",
@@ -479,7 +481,9 @@ class LocalApiRoutes:
                         "Requested options only pre-fill the approval popup: the owner has "
                         "the last word and may change any of them. Missing fields use the "
                         "owner's defaults. An invalid value answers 400 with "
-                        "errors: [{field, message}]."
+                        "errors: [{field, message}]; an explicit null is invalid for ttlHours, "
+                        "pageSizeMax and permissions (omit the field instead); only "
+                        "prefixTemplateId accepts null."
                     ),
                 },
                 "permissions": {
@@ -647,7 +651,7 @@ class LocalApiRoutes:
         page_size = DEFAULT_PAGE_SIZE
         if "pageSize" in query:
             raw_size = query["pageSize"][0]
-            if not raw_size.isdigit() or int(raw_size) < 1:
+            if not (raw_size.isascii() and raw_size.isdecimal()) or int(raw_size) < 1:
                 raise _Problem(400, "pageSize must be a positive integer.")
             page_size = int(raw_size)
         latest = None

@@ -34,7 +34,6 @@ from mk96_app_debian_rocket_tool.async_utils import run_in_thread
 from mk96_app_debian_rocket_tool.chat_window import ChatWindow
 from mk96_app_debian_rocket_tool.gtk_helpers import notify_error, notify_message
 from mk96_app_debian_rocket_tool.local_api_routes import (
-    DECISION_ALLOWED,
     ApiRequest,
     ApiResponse,
     HistoryPage,

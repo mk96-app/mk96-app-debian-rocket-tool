@@ -1,4 +1,7 @@
+import datetime
+
 import pytest
+import yaml
 
 from mk96_app_debian_rocket_tool.config import (
     add_exposure,
@@ -439,3 +442,33 @@ def test_add_update_remove_template():
     remove_template(config, template["id"])
     assert find_template(config, template["id"]) is None
     update_template(config, "missing", "a", "b")
+
+
+@pytest.mark.parametrize(
+    "api_local",
+    [
+        {"plantillas": 5},
+        {"plantillas": "robot"},
+        {"plantillas": [{"id": 1, "nombre": "a", "texto": "t"}]},
+        {"plantillas": [{"id": True, "nombre": "a", "texto": "t"}]},
+        {"plantillas": [{"id": datetime.date(2026, 1, 1), "nombre": "a", "texto": "t"}]},
+        {"plantillas": [{"id": ["x"], "nombre": "a", "texto": "t"}]},
+        {"plantillas": [{"id": "", "nombre": "a", "texto": "t"}]},
+        {"plantilla_defecto": ["x"]},
+        {
+            "plantillas": [
+                {"id": "dup", "nombre": "a", "texto": "t"},
+                {"id": "dup", "nombre": "b", "texto": "u"},
+            ],
+            "plantilla_defecto": "dup",
+        },
+    ],
+)
+def test_parse_config_hand_edited_templates_never_crash(api_local):
+    text = yaml.safe_dump({"api_local": api_local})
+    section = parse_config(text)["api_local"]
+    ids = [t["id"] for t in section["plantillas"]]
+    assert all(isinstance(i, str) and i for i in ids)
+    assert len(ids) == len(set(ids))
+    default = section["plantilla_defecto"]
+    assert default is None or default in ids
