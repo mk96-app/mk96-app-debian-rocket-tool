@@ -2,6 +2,8 @@
 
 Used from several HTTP request threads, so the stateful classes guard their data with a
 lock. Only the SHA-256 of a session token is kept; the plain token is returned once.
+The one exception is a manual session (created by the owner in the app): its plain token
+is also kept in memory, in the store only, so the owner can copy it later.
 """
 
 import hashlib
@@ -37,6 +39,7 @@ KNOWN_PROGRAMS = {
 }
 SHELLS = frozenset({"bash", "sh", "zsh", "fish", "dash"})
 UNKNOWN_PROGRAM = "desconocido"
+MANUAL_PROGRAM = "Manual (creada desde la app)"
 
 
 def utc_now() -> datetime:
@@ -84,6 +87,7 @@ class Session:
     expires_at: datetime
     grants: dict[str, Grant]
     options: SessionOptions
+    is_manual: bool = False  # created by the owner in the app, so its token is kept
 
 
 class SessionStore:
@@ -96,6 +100,7 @@ class SessionStore:
         self._token_factory = token_factory
         self._lock = threading.Lock()
         self._sessions: dict[str, Session] = {}
+        self._kept_tokens: dict[str, str] = {}  # session_id -> plain token, manual only
 
     def create(
         self,
@@ -106,6 +111,7 @@ class SessionStore:
         pid: int,
         grants: dict[str, Grant],
         options: SessionOptions,
+        keep_token: bool = False,
     ) -> tuple[Session, str]:
         token = self._token_factory()
         session = Session(
@@ -119,9 +125,12 @@ class SessionStore:
             expires_at=self._clock() + timedelta(hours=options.ttl_hours),
             grants=dict(grants),
             options=options,
+            is_manual=keep_token,
         )
         with self._lock:
             self._sessions[session.session_id] = session
+            if keep_token:
+                self._kept_tokens[session.session_id] = token
         return session, token
 
     def authenticate(self, token: str) -> Session | None:
@@ -135,24 +144,35 @@ class SessionStore:
             if found is None:
                 return None
             if found.expires_at <= now:
-                del self._sessions[found.session_id]
+                self._drop(found.session_id)
                 return None
             return found
 
+    def _drop(self, session_id: str) -> bool:
+        """Remove a session and its kept token. Caller must hold the lock."""
+        self._kept_tokens.pop(session_id, None)
+        return self._sessions.pop(session_id, None) is not None
+
+    def token_for(self, session_id: str) -> str | None:
+        """Plain token of an active manual session; None for any other session."""
+        with self._lock:
+            return self._kept_tokens.get(session_id)
+
     def revoke(self, session_id: str) -> bool:
         with self._lock:
-            return self._sessions.pop(session_id, None) is not None
+            return self._drop(session_id)
 
     def revoke_all(self) -> None:
         with self._lock:
             self._sessions.clear()
+            self._kept_tokens.clear()
 
     def prune_expired(self) -> bool:
         now = self._clock()
         with self._lock:
             expired = [sid for sid, s in self._sessions.items() if s.expires_at <= now]
             for sid in expired:
-                del self._sessions[sid]
+                self._drop(sid)
         return bool(expired)
 
     def active(self) -> list[Session]:

@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from mk96_app_debian_rocket_tool.local_api_sessions import (
+    MANUAL_PROGRAM,
     Grant,
     LoginGuard,
     PostRateLimiter,
@@ -179,3 +180,49 @@ def test_effective_grant_non_boolean_exposure_values_deny(value):
 )
 def test_render_prefix(template, client, expected):
     assert render_prefix(template, client) == expected
+
+
+def _create_kept(store, keep_token, ttl_hours=8):
+    options = SessionOptions(ttl_hours=ttl_hours, max_read=500, prefix_template=None)
+    return store.create(
+        "mine", [], MANUAL_PROGRAM, None, 0, {}, options, keep_token=keep_token
+    )
+
+
+def test_manual_session_keeps_token():
+    store = _store(FakeClock())
+    session, token = _create_kept(store, True)
+    assert session.is_manual is True
+    assert store.token_for(session.session_id) == token
+    assert store.authenticate(token) is session
+
+
+def test_requested_session_has_no_token():
+    store = _store(FakeClock())
+    session, _token = _create_kept(store, False)
+    assert session.is_manual is False
+    assert store.token_for(session.session_id) is None
+    assert store.token_for("unknown") is None
+    assert not hasattr(session, "token")
+
+
+def test_revoked_or_expired_manual_session_drops_token():
+    clock = FakeClock()
+    store = _store(clock)
+    a, _ = _create_kept(store, True)
+    b, _ = _create_kept(store, True)
+    c, token_c = _create_kept(store, True, ttl_hours=1)
+    d, _ = _create_kept(store, True)
+    store.revoke(a.session_id)
+    assert store.token_for(a.session_id) is None
+    clock.advance(hours=2)
+    assert store.authenticate(token_c) is None  # expired on authenticate
+    assert store.token_for(c.session_id) is None
+    assert store.token_for(b.session_id) is not None  # 8h sessions still alive at 2h
+    clock.advance(hours=7)
+    assert store.prune_expired() is True
+    assert store.token_for(b.session_id) is None
+    e, _ = _create_kept(store, True)
+    store.revoke_all()
+    assert store.token_for(e.session_id) is None
+    assert store.token_for(d.session_id) is None
