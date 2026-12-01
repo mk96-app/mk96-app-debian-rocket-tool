@@ -1,30 +1,71 @@
 import pytest
 from datetime import datetime, timedelta, timezone
 
+from mk96_app_debian_rocket_tool.local_api_sessions import Grant, Session, SessionOptions
 from mk96_app_debian_rocket_tool.local_api_window import describe_session, describe_session_short
 
 NOW = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc).astimezone()
 
 
-@pytest.mark.parametrize("short", [False, True], ids=["full", "short"])
-def test_describe_session_today_omits_date(short):
-    expires = NOW.replace(hour=18, minute=40)
-    now = NOW.replace(hour=10)
-    if short:
-        text = describe_session_short("claude-code", expires, now)
-        assert text == "claude-code · caduca 18:40"
-    else:
-        text = describe_session("claude-code", ["curl", "bash", "claude"], expires, now)
-        assert text == "claude-code · curl ← bash ← claude · caduca 18:40"
+def _session(grants, prefix="🤖 [{cliente}]", cwd="/home/u/repos/app", expires=None):
+    return Session(
+        session_id="s1",
+        client_name="claude-code",
+        process_chain=["curl", "bash", "claude"],
+        program="Claude Code",
+        cwd=cwd,
+        pid=1,
+        token_hash="h",
+        expires_at=expires or NOW.replace(hour=18, minute=40),
+        grants=grants,
+        options=SessionOptions(ttl_hours=4, max_read=500, prefix_template=prefix),
+    )
 
 
-@pytest.mark.parametrize("short", [False, True], ids=["full", "short"])
-def test_describe_session_other_day_includes_date(short):
+EXPOSURES = {
+    "e1": {"id": "e1", "nombre": "Mk96TempChannel", "room_type": "c"},
+    "e2": {"id": "e2", "nombre": "ana", "room_type": "d"},
+}
+
+
+def test_describe_session_two_lines():
+    session = _session({"e1": Grant("e1", True, True), "e2": Grant("e2", True, False)})
+    first, second = describe_session(session, EXPOSURES, "/home/u", NOW.replace(hour=10))
+    assert first == "claude-code   Claude Code · ~/repos/app"
+    assert second == (
+        "#Mk96TempChannel (leer, publicar), @ana (DM) (leer)"
+        " · prefijo 🤖 [{cliente}] · caduca 18:40"
+    )
+
+
+def test_describe_session_no_prefix_and_unknown_cwd():
+    session = _session({"e1": Grant("e1", False, True)}, prefix=None, cwd=None)
+    first, second = describe_session(session, EXPOSURES, "/home/u", NOW.replace(hour=10))
+    assert first == "claude-code   Claude Code · desconocida"
+    assert second == "#Mk96TempChannel (publicar) · prefijo sin prefijo · caduca 18:40"
+
+
+def test_describe_session_room_removed_from_config_shows_id_fallback():
+    session = _session({"gone": Grant("gone", True, False)})
+    _first, second = describe_session(session, {}, "/home/u", NOW.replace(hour=10))
+    assert second.startswith("gone (leer) · prefijo ")
+
+
+def test_describe_session_other_day_includes_date():
     now = NOW.replace(hour=20, minute=0)
     expires = (now + timedelta(days=1)).replace(hour=8, minute=5)
-    if short:
+    session = _session({"e1": Grant("e1", True, False)}, expires=expires)
+    _first, second = describe_session(session, EXPOSURES, "/home/u", now)
+    assert second.endswith(f"caduca {expires:%d/%m} 08:05")
+
+
+@pytest.mark.parametrize("case", ["today", "other_day"])
+def test_describe_session_short(case):
+    if case == "today":
+        expires, now = NOW.replace(hour=18, minute=40), NOW.replace(hour=10)
+        assert describe_session_short("claude-code", expires, now) == "claude-code · caduca 18:40"
+    else:
+        now = NOW.replace(hour=20, minute=0)
+        expires = (now + timedelta(days=1)).replace(hour=8, minute=5)
         text = describe_session_short("claude-code", expires, now)
         assert text == f"claude-code · caduca {expires:%d/%m} 08:05"
-    else:
-        text = describe_session("claude-code", ["curl"], expires, now)
-        assert text == f"claude-code · curl · caduca {expires:%d/%m} 08:05"

@@ -13,16 +13,22 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import GLib, Gtk, Pango
 
-from mk96_app_debian_rocket_tool.api_approval_dialog import CHAIN_SEPARATOR, UNKNOWN_PROCESS
+from mk96_app_debian_rocket_tool.api_approval_dialog import NO_PREFIX_LABEL, short_path
 from mk96_app_debian_rocket_tool.config import (
     API_READ_LIMIT_OPTIONS,
     API_TTL_HOURS_OPTIONS,
     add_exposure,
+    add_template,
+    find_template,
     remove_exposure,
+    remove_template,
+    set_default_template,
     set_exposure_permissions,
+    update_template,
 )
 from mk96_app_debian_rocket_tool.gtk_helpers import open_room_picker
 from mk96_app_debian_rocket_tool.local_api_server import socket_path
+from mk96_app_debian_rocket_tool.local_api_sessions import Session
 
 logger = logging.getLogger(__name__)
 
@@ -43,12 +49,31 @@ def _expiry_text(expires_at: datetime, now: datetime) -> str:
 
 
 def describe_session(
-    client_name: str, process_chain: list[str], expires_at: datetime, now: datetime
-) -> str:
-    """One-line session summary: `client · a ← b ← c · caduca HH:MM` (local time; the
-    date `dd/mm` is added when the expiry is not today)."""
-    chain = CHAIN_SEPARATOR.join(process_chain) if process_chain else UNKNOWN_PROCESS
-    return SESSION_FIELD_SEPARATOR.join((client_name, chain, _expiry_text(expires_at, now)))
+    session: Session, exposures_by_id: dict[str, dict], home: str, now: datetime
+) -> tuple[str, str]:
+    """Two lines for the session list: `client   Program · Folder` and
+    `#room (leer, publicar), ... · prefijo <text|sin prefijo> · caduca HH:MM`. A room that
+    is no longer in the config is shown by its id."""
+    first = f"{session.client_name}   {session.program}{SESSION_FIELD_SEPARATOR}" + short_path(
+        session.cwd, home
+    )
+    rooms = []
+    for room_id, grant in session.grants.items():
+        exposure = exposures_by_id.get(room_id)
+        name = describe_exposure_room(exposure) if exposure is not None else room_id
+        permissions = ", ".join(
+            label for label, allowed in (("leer", grant.read), ("publicar", grant.post)) if allowed
+        )
+        rooms.append(f"{name} ({permissions})")
+    prefix = session.options.prefix_template
+    second = SESSION_FIELD_SEPARATOR.join(
+        (
+            ", ".join(rooms),
+            "prefijo " + (prefix if prefix is not None else NO_PREFIX_LABEL.lower()),
+            _expiry_text(session.expires_at, now),
+        )
+    )
+    return first, second
 
 
 def describe_session_short(client_name: str, expires_at: datetime, now: datetime) -> str:
@@ -72,7 +97,7 @@ class LocalApiWindow(Gtk.Box):
         self._known_rooms_by_server: dict[str, list] = {}
         self._server_status: dict[str, str] = {}
         self._selected_server_id: str | None = None
-        self._sessions: list[tuple[str, str]] = []
+        self._sessions: list[tuple[str, tuple[str, str]]] = []
 
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         content.set_border_width(12)
@@ -108,6 +133,7 @@ class LocalApiWindow(Gtk.Box):
 
         content.pack_start(self._build_rooms_section(), True, True, 0)
         content.pack_start(self._build_limits_section(), False, False, 0)
+        content.pack_start(self._build_templates_section(), False, False, 0)
         content.pack_start(self._build_sessions_section(), True, True, 0)
 
         self._refresh_server_combo()
@@ -125,6 +151,7 @@ class LocalApiWindow(Gtk.Box):
         self._enable_check.handler_unblock(self._enable_handler)
         self._refresh_server_combo()
         self._refresh_rooms_list()
+        self._refresh_templates()
 
     def set_known_rooms(self, servidor_id: str, rooms: list) -> None:
         self._known_rooms_by_server[servidor_id] = rooms
@@ -145,8 +172,8 @@ class LocalApiWindow(Gtk.Box):
             self._status_label.set_text("")
             self._status_label.hide()
 
-    def set_sessions(self, rows: list[tuple[str, str]]) -> None:
-        """rows: (session_id, label), see describe_session."""
+    def set_sessions(self, rows: list[tuple[str, tuple[str, str]]]) -> None:
+        """rows: (session_id, (line1, line2)), see describe_session."""
         self._sessions = list(rows)
         self._refresh_sessions()
 
@@ -302,22 +329,168 @@ class LocalApiWindow(Gtk.Box):
         api = self._config["api_local"]
         grid = Gtk.Grid(column_spacing=8, row_spacing=6)
 
-        grid.attach(Gtk.Label(label="Lectura máxima por consulta:", xalign=0), 0, 0, 1, 1)
+        grid.attach(Gtk.Label(label="Lectura máxima por defecto:", xalign=0), 0, 0, 1, 1)
         limit_combo = self._make_option_combo(
             API_READ_LIMIT_OPTIONS, api["max_mensajes_lectura"], str, "max_mensajes_lectura"
         )
         grid.attach(limit_combo, 1, 0, 1, 1)
         grid.attach(Gtk.Label(label="mensajes", xalign=0), 2, 0, 1, 1)
 
-        grid.attach(Gtk.Label(label="Duración del token:", xalign=0), 0, 1, 1, 1)
+        grid.attach(Gtk.Label(label="Duración por defecto:", xalign=0), 0, 1, 1, 1)
         ttl_combo = self._make_option_combo(
             API_TTL_HOURS_OPTIONS, api["ttl_horas"], lambda hours: f"{hours} h", "ttl_horas"
         )
         grid.attach(ttl_combo, 1, 1, 1, 1)
 
-        grid.attach(Gtk.Label(label="Marca en los mensajes:", xalign=0), 0, 2, 1, 1)
-        grid.attach(Gtk.Label(label='"🤖 [<cliente>]" (fija)', xalign=0), 1, 2, 2, 1)
         return grid
+
+    # -- Prefix templates -----------------------------------------------------------------
+
+    def _build_templates_section(self) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.pack_start(Gtk.Label(label="Plantillas de prefijo", xalign=0), False, False, 0)
+        self._templates_list = Gtk.ListBox()
+        self._templates_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        placeholder = Gtk.Label(label="No hay plantillas: los mensajes no llevarán prefijo.")
+        placeholder.set_margin_top(8)
+        placeholder.set_margin_bottom(8)
+        placeholder.show()
+        self._templates_list.set_placeholder(placeholder)
+        self._templates_list.connect("selected-rows-changed", lambda _l: self._refresh_template_buttons())
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_shadow_type(Gtk.ShadowType.IN)
+        scroller.set_min_content_height(70)
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.add(self._templates_list)
+        box.pack_start(scroller, True, True, 0)
+
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        add_button = Gtk.Button(label="+ Añadir")
+        add_button.connect("clicked", lambda _b: self._add_template())
+        self._edit_template_button = Gtk.Button(label="Editar")
+        self._edit_template_button.connect("clicked", lambda _b: self._edit_template())
+        self._delete_template_button = Gtk.Button(label="Borrar")
+        self._delete_template_button.get_style_context().add_class("destructive-action")
+        self._delete_template_button.connect("clicked", lambda _b: self._delete_template())
+        for button in (add_button, self._edit_template_button, self._delete_template_button):
+            buttons.pack_start(button, False, False, 0)
+        box.pack_start(buttons, False, False, 0)
+
+        default_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        default_row.pack_start(Gtk.Label(label="Plantilla por defecto:", xalign=0), False, False, 0)
+        self._default_template_combo = Gtk.ComboBoxText()
+        self._default_template_handler = self._default_template_combo.connect(
+            "changed", self._on_default_template_changed
+        )
+        default_row.pack_start(self._default_template_combo, False, False, 0)
+        box.pack_start(default_row, False, False, 0)
+
+        self._template_row_ids: dict[Gtk.ListBoxRow, str] = {}
+        self._refresh_templates()
+        return box
+
+    def _refresh_templates(self, select_id: str | None = None) -> None:
+        """Rebuilds the list and the default combo from the current config."""
+        templates = self._config["api_local"]["plantillas"]
+        self._template_row_ids = {}
+        for child in self._templates_list.get_children():
+            self._templates_list.remove(child)
+        for template in templates:
+            label = Gtk.Label(label=f"{template['nombre']} — {template['texto']}", xalign=0)
+            label.set_ellipsize(Pango.EllipsizeMode.END)
+            label.set_margin_top(4)
+            label.set_margin_bottom(4)
+            label.set_margin_start(6)
+            list_row = Gtk.ListBoxRow()
+            list_row.add(label)
+            self._templates_list.add(list_row)
+            self._template_row_ids[list_row] = template["id"]
+            if template["id"] == select_id:
+                self._templates_list.select_row(list_row)
+        self._templates_list.show_all()
+
+        combo = self._default_template_combo
+        combo.handler_block(self._default_template_handler)
+        combo.remove_all()
+        for template in templates:
+            combo.append(template["id"], template["nombre"])
+        combo.append("", NO_PREFIX_LABEL)
+        current = self._config["api_local"]["plantilla_defecto"]
+        combo.set_active_id(current if find_template(self._config, current) else "")
+        combo.handler_unblock(self._default_template_handler)
+        self._refresh_template_buttons()
+
+    def _selected_template_id(self) -> str | None:
+        row = self._templates_list.get_selected_row()
+        return self._template_row_ids.get(row) if row is not None else None
+
+    def _refresh_template_buttons(self) -> None:
+        has_selection = self._selected_template_id() is not None
+        self._edit_template_button.set_sensitive(has_selection)
+        self._delete_template_button.set_sensitive(has_selection)
+
+    def _ask_template(self, title: str, nombre: str = "", texto: str = "") -> tuple[str, str] | None:
+        dialog = Gtk.Dialog(title=title, transient_for=self.get_toplevel(), modal=True)
+        dialog.add_button("Cancelar", Gtk.ResponseType.CANCEL)
+        accept = dialog.add_button("Guardar", Gtk.ResponseType.OK)
+        accept.get_style_context().add_class("suggested-action")
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        grid = Gtk.Grid(column_spacing=8, row_spacing=6)
+        grid.set_border_width(12)
+        name_entry = Gtk.Entry(text=nombre, activates_default=True, hexpand=True)
+        text_entry = Gtk.Entry(text=texto, activates_default=True, hexpand=True)
+        grid.attach(Gtk.Label(label="Nombre:", xalign=0), 0, 0, 1, 1)
+        grid.attach(name_entry, 1, 0, 1, 1)
+        grid.attach(Gtk.Label(label="Texto:", xalign=0), 0, 1, 1, 1)
+        grid.attach(text_entry, 1, 1, 1, 1)
+        hint = Gtk.Label(label="Usa {cliente} para el nombre del cliente", xalign=0)
+        hint.get_style_context().add_class("dim-label")
+        grid.attach(hint, 1, 2, 1, 1)
+        dialog.get_content_area().add(grid)
+        dialog.show_all()
+
+        def validate(*_args) -> None:
+            accept.set_sensitive(bool(name_entry.get_text().strip()) and bool(text_entry.get_text()))
+
+        name_entry.connect("changed", validate)
+        text_entry.connect("changed", validate)
+        validate()
+        response = dialog.run()
+        result = (name_entry.get_text().strip(), text_entry.get_text())
+        dialog.destroy()
+        return result if response == Gtk.ResponseType.OK else None
+
+    def _add_template(self) -> None:
+        answer = self._ask_template("Añadir plantilla")
+        if answer is None:
+            return
+        template = add_template(self._config, *answer)
+        self._emit_config_changed()
+        self._refresh_templates(select_id=template["id"])
+
+    def _edit_template(self) -> None:
+        template_id = self._selected_template_id()
+        template = find_template(self._config, template_id) if template_id else None
+        if template is None:
+            return
+        answer = self._ask_template("Editar plantilla", template["nombre"], template["texto"])
+        if answer is None:
+            return
+        update_template(self._config, template_id, *answer)
+        self._emit_config_changed()
+        self._refresh_templates(select_id=template_id)
+
+    def _delete_template(self) -> None:
+        template_id = self._selected_template_id()
+        if template_id is None:
+            return
+        remove_template(self._config, template_id)
+        self._emit_config_changed()
+        self._refresh_templates()
+
+    def _on_default_template_changed(self, combo) -> None:
+        set_default_template(self._config, combo.get_active_id() or None)
+        self._emit_config_changed()
 
     def _make_option_combo(self, options, current, format_option, config_key: str) -> Gtk.ComboBoxText:
         combo = Gtk.ComboBoxText()
@@ -355,12 +528,18 @@ class LocalApiWindow(Gtk.Box):
     def _refresh_sessions(self) -> None:
         for child in self._sessions_list.get_children():
             self._sessions_list.remove(child)
-        for session_id, text in self._sessions:
+        for session_id, (line1, line2) in self._sessions:
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             row.set_border_width(6)
-            label = Gtk.Label(label=text, xalign=0)
-            label.set_ellipsize(Pango.EllipsizeMode.END)
-            row.pack_start(label, True, True, 0)
+            texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            first = Gtk.Label(label=line1, xalign=0)
+            first.set_ellipsize(Pango.EllipsizeMode.END)
+            second = Gtk.Label(label=line2, xalign=0)
+            second.set_ellipsize(Pango.EllipsizeMode.END)
+            second.get_style_context().add_class("dim-label")
+            texts.pack_start(first, False, False, 0)
+            texts.pack_start(second, False, False, 0)
+            row.pack_start(texts, True, True, 0)
             revoke_button = Gtk.Button(label="Revocar")
             revoke_button.connect(
                 "clicked", lambda _b, sid=session_id: self._callbacks["on_revoke"](sid)
