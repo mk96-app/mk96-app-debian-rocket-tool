@@ -63,7 +63,7 @@ Un calendario local (funciona aunque no estés conectado a ningún servidor):
 | Configuración... | Abre la ventana de ajustes (pestañas Servidores, Alertas y Reuniones) |
 | Alertas | Lista tus reglas con una casilla para activar o desactivar cada una |
 | Reuniones | Muestra las próximas reuniones y da acceso a su configuración |
-| Herramientas | "Marcar como leído...", cambiar tu estado (disponible, ausente, ocupado, invisible) y abrir la carpeta de sonidos propios |
+| Herramientas | "Marcar como leído...", cambiar tu estado (disponible, ausente, ocupado, invisible) y abrir la carpeta de sonidos propios; el submenú "Sesiones API" (solo con la API en marcha) |
 | No molestar | Silencio de 1 hora, 4 horas o indefinido, y "Desactivar" |
 | Salir | Cierra la aplicación |
 

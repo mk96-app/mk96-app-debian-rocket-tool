@@ -344,4 +344,17 @@ def test_new_session_dialog_when_api_stopped_shows_reason_and_opens_nothing(monk
     monkeypatch.setattr(app_module, "notify_error", lambda *a: shown.append(a))
     application._open_new_session_dialog()
     assert application._new_session_dialog is None
-    assert len(shown) == 2
+    assert shown == [app_module.API_STATUS_NOT_RUNNING, ("No se puede crear la sesión", app_module.API_STATUS_NOT_RUNNING)]
+
+
+def test_manual_session_dialog_from_previous_run_creates_nothing():
+    application = _app_with_store()
+    application._api_generation = 1
+    callback = application._create_callback_for(application._api_generation)
+    application._api_generation = 2  # API stopped and started again: new store
+    with pytest.raises(RuntimeError) as error:
+        callback("tool", REAL_GRANTS, OPTIONS)
+    assert str(error.value) == app_module.API_STATUS_NOT_RUNNING
+    assert application._api_sessions.active() == []
+    current = application._create_callback_for(2)
+    assert current("tool", REAL_GRANTS, OPTIONS)

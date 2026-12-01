@@ -740,6 +740,9 @@ class Application:
         """Stops the server, drops every session and denies a pending approval."""
         self._api_generation += 1
         self._deny_pending_approval()
+        dialog, self._new_session_dialog = self._new_session_dialog, None
+        if dialog is not None:
+            dialog.destroy()
         server, self._api_server = self._api_server, None
         sessions, self._api_sessions = self._api_sessions, None
         if server is not None:
@@ -814,6 +817,19 @@ class Application:
         self._refresh_api_sessions()
         return token
 
+    def _create_callback_for(
+        self, generation: int
+    ) -> Callable[[str, dict[str, Grant], SessionOptions], str]:
+        """`on_create` of a dialog opened in API run `generation`: refuses once the API was
+        stopped (even if started again), so it never creates in a newer store."""
+
+        def create(client_name: str, grants: dict[str, Grant], options: SessionOptions) -> str:
+            if generation != self._api_generation:
+                raise RuntimeError(API_STATUS_NOT_RUNNING)
+            return self._create_manual_session(client_name, grants, options)
+
+        return create
+
     def _copy_session_token(self, session_id: str) -> None:
         """Main thread: puts the token of a manual session on the clipboard. Does nothing
         for any other session or one that is gone."""
@@ -849,7 +865,7 @@ class Application:
             api.get("plantilla_defecto"),
             api.get("ttl_horas"),
             api.get("max_mensajes_lectura"),
-            self._create_manual_session,
+            self._create_callback_for(self._api_generation),
         )
         dialog.connect("destroy", self._on_new_session_dialog_closed)
         self._new_session_dialog = dialog

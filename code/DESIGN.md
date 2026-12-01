@@ -164,9 +164,9 @@ python3 -m pytest                        # corre los tests de lógica pura
   (se sustituye bajo un lock; los hilos de petición nunca leen la config viva ni tocan GTK);
   `_request_approval` empaqueta la petición en un `PendingApproval` (petición, copia de ajustes,
   generación) y devuelve `(decisión, permisos, opciones)`; tiempo agotado, abandono o API
-  parada dan `TIMEOUT`/`DENIED` sin opciones; `tray.py` muestra un submenú "API local" (una entrada por
-  sesión para revocarla, más "Revocar todas") solo mientras la API está activa; las sesiones
-  manuales añaden "Copiar token" y el submenú ofrece "Nueva sesión...". `app.py` crea las
+  parada dan `TIMEOUT`/`DENIED` sin opciones; `tray.py` muestra un submenú "Sesiones API" dentro de
+  Herramientas (una entrada por sesión para revocarla, más "Nueva sesión..." y "Revocar todas")
+  solo mientras la API está activa; las sesiones manuales añaden "Copiar token". `app.py` crea las
   sesiones manuales (`_create_manual_session`), copia el token al portapapeles
   (`_copy_session_token`, nunca lo registra) y, con la API parada, no crea nada: muestra el
   motivo en la pestaña y en una notificación.
