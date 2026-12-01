@@ -4,6 +4,8 @@ import pytest
 
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     MANUAL_PROGRAM,
+    PERMISSION_CONFIG_KEYS,
+    PERMISSIONS,
     Grant,
     LoginGuard,
     PostRateLimiter,
@@ -40,7 +42,7 @@ def _create(store, ttl_hours=8):
         "Claude Code",
         "/home/u/proj",
         4242,
-        {"r1": Grant("r1", True, True)},
+        {"r1": Grant("r1", frozenset({"READ", "POST"}))},
         options,
     )
 
@@ -93,9 +95,9 @@ def test_revoke_and_revoke_all():
 
 
 def test_effective_grant_is_intersection_with_config():
-    grant = Grant("r1", True, True)
+    grant = Grant("r1", frozenset({"READ", "POST"}))
     exposure = {"id": "r1", "leer": True, "publicar": False}
-    assert effective_grant(grant, exposure) == Grant("r1", True, False)
+    assert effective_grant(grant, exposure) == Grant("r1", frozenset({"READ"}))
     assert effective_grant(grant, None) is None
     assert effective_grant(None, exposure) is None
     assert effective_grant(grant, {"id": "r1", "leer": False, "publicar": False}) is None
@@ -165,8 +167,8 @@ def test_sanitize_client_name(raw, expected):
 
 @pytest.mark.parametrize("value", ["false", 1, None])
 def test_effective_grant_non_boolean_exposure_values_deny(value):
-    exposure = {"id": "r1", "leer": value, "publicar": value}
-    assert effective_grant(Grant("r1", True, True), exposure) is None
+    exposure = {key: value for key in PERMISSION_CONFIG_KEYS.values()}
+    assert effective_grant(Grant("r1", frozenset(PERMISSIONS)), exposure) is None
 
 
 @pytest.mark.parametrize(
@@ -239,3 +241,52 @@ def test_token_for_never_hands_out_token_of_expired_session():
     assert store.token_for(session.session_id) is None  # before any authenticate/prune
     assert store.token_for(session.session_id) is None
     assert session not in store.active()
+
+
+def test_permission_names_and_config_keys():
+    assert PERMISSIONS == ("READ", "POST", "EDIT", "DELETE", "CLEAN")
+    assert PERMISSION_CONFIG_KEYS == {
+        "READ": "leer",
+        "POST": "publicar",
+        "EDIT": "editar",
+        "DELETE": "borrar",
+        "CLEAN": "limpiar",
+    }
+
+
+def test_grant_allows_only_its_permissions():
+    grant = Grant("r1", frozenset({"READ", "CLEAN"}))
+    assert [p for p in PERMISSIONS if grant.allows(p)] == ["READ", "CLEAN"]
+
+
+@pytest.mark.parametrize("permissions", [frozenset({"ADMIN"}), frozenset({"read"}), {"READ"}])
+def test_grant_rejects_unknown_names_and_non_frozensets(permissions):
+    with pytest.raises(ValueError):
+        Grant("r1", permissions)
+
+
+def _flags(*allowed):
+    return {"id": "r1", **{key: p in allowed for p, key in PERMISSION_CONFIG_KEYS.items()}}
+
+
+@pytest.mark.parametrize(
+    "granted, allowed, expected",
+    [
+        (PERMISSIONS, PERMISSIONS, PERMISSIONS),
+        (PERMISSIONS, ("READ", "POST"), ("READ", "POST")),
+        (("EDIT", "DELETE", "CLEAN"), ("READ", "POST"), None),
+        (("READ", "EDIT"), ("EDIT", "CLEAN"), ("EDIT",)),
+        (("DELETE",), ("DELETE",), ("DELETE",)),
+        (("CLEAN",), PERMISSIONS, ("CLEAN",)),
+        ((), PERMISSIONS, None),
+        (PERMISSIONS, (), None),
+    ],
+)
+def test_effective_grant_intersects_five_permissions(granted, allowed, expected):
+    result = effective_grant(Grant("r1", frozenset(granted)), _flags(*allowed))
+    assert result == (None if expected is None else Grant("r1", frozenset(expected)))
+
+
+def test_effective_grant_new_flags_must_be_strictly_true():
+    exposure = {"id": "r1", "leer": False, "publicar": False, "editar": 1, "borrar": "true"}
+    assert effective_grant(Grant("r1", frozenset({"EDIT", "DELETE"})), exposure) is None

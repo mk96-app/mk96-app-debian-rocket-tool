@@ -277,7 +277,7 @@ class FakeClipboard:
         self.stored = True
 
 
-REAL_GRANTS = {"exp-1": Grant("exp-1", True, False)}
+REAL_GRANTS = {"exp-1": Grant("exp-1", frozenset({"READ"}))}
 
 
 def _app_with_store():

@@ -30,7 +30,8 @@ EXPOSURES = {
 
 def test_describe_session_two_lines():
     session = _session(
-        {"e1": Grant("e1", True, True), "e2": Grant("e2", True, False)}, prefix="🤖 [{cliente}] "
+        {"e1": Grant("e1", frozenset({"READ", "POST"})), "e2": Grant("e2", frozenset({"READ"}))},
+        prefix="🤖 [{cliente}] ",
     )
     first, second = describe_session(session, EXPOSURES, "/home/u", NOW.replace(hour=10))
     assert first == "claude-code   Claude Code · ~/repos/app"
@@ -40,15 +41,25 @@ def test_describe_session_two_lines():
     )
 
 
+def test_describe_session_lists_all_permissions_in_order():
+    granted = frozenset({"CLEAN", "DELETE", "EDIT", "POST", "READ"})
+    session = _session({"e1": Grant("e1", granted)}, prefix=None)
+    _first, second = describe_session(session, EXPOSURES, "/home/u", NOW.replace(hour=10))
+    assert second.startswith("#Mk96TempChannel (leer, publicar, editar, borrar, limpiar) · ")
+    session = _session({"e1": Grant("e1", frozenset({"CLEAN", "READ"}))}, prefix=None)
+    _first, second = describe_session(session, EXPOSURES, "/home/u", NOW.replace(hour=10))
+    assert second.startswith("#Mk96TempChannel (leer, limpiar) · ")
+
+
 def test_describe_session_no_prefix_and_unknown_cwd():
-    session = _session({"e1": Grant("e1", False, True)}, prefix=None, cwd=None)
+    session = _session({"e1": Grant("e1", frozenset({"POST"}))}, prefix=None, cwd=None)
     first, second = describe_session(session, EXPOSURES, "/home/u", NOW.replace(hour=10))
     assert first == "claude-code   Claude Code · desconocida"
     assert second == "#Mk96TempChannel (publicar) · sin prefijo · caduca 18:40"
 
 
 def test_describe_session_room_removed_from_config_shows_id_fallback():
-    session = _session({"gone": Grant("gone", True, False)})
+    session = _session({"gone": Grant("gone", frozenset({"READ"}))})
     _first, second = describe_session(session, {}, "/home/u", NOW.replace(hour=10))
     assert second.startswith("gone (leer) · prefijo ")
 
@@ -56,7 +67,7 @@ def test_describe_session_room_removed_from_config_shows_id_fallback():
 def test_describe_session_other_day_includes_date():
     now = NOW.replace(hour=20, minute=0)
     expires = (now + timedelta(days=1)).replace(hour=8, minute=5)
-    session = _session({"e1": Grant("e1", True, False)}, expires=expires)
+    session = _session({"e1": Grant("e1", frozenset({"READ"}))}, expires=expires)
     _first, second = describe_session(session, EXPOSURES, "/home/u", now)
     assert second.endswith(f"caduca {expires:%d/%m} 08:05")
 

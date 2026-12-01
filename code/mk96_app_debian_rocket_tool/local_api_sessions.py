@@ -18,7 +18,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from mk96_app_debian_rocket_tool.config import API_READ_LIMIT_OPTIONS, API_TTL_HOURS_OPTIONS
+from mk96_app_debian_rocket_tool.config import (
+    API_PERMISSION_KEYS,
+    API_READ_LIMIT_OPTIONS,
+    API_TTL_HOURS_OPTIONS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +45,22 @@ SHELLS = frozenset({"bash", "sh", "zsh", "fish", "dash"})
 UNKNOWN_PROGRAM = "desconocido"
 MANUAL_PROGRAM = "Manual (creada desde la app)"
 
+PERMISSION_READ = "READ"
+PERMISSION_POST = "POST"
+PERMISSION_EDIT = "EDIT"
+PERMISSION_DELETE = "DELETE"
+PERMISSION_CLEAN = "CLEAN"
+# Per-room permissions, in the order used everywhere they are listed (JSON, UI).
+PERMISSIONS: tuple[str, ...] = (
+    PERMISSION_READ,
+    PERMISSION_POST,
+    PERMISSION_EDIT,
+    PERMISSION_DELETE,
+    PERMISSION_CLEAN,
+)
+# Permission name -> flag of an exposed room in config.yaml (`api_local.salas`).
+PERMISSION_CONFIG_KEYS: dict[str, str] = dict(zip(PERMISSIONS, API_PERMISSION_KEYS))
+
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -52,9 +72,20 @@ def _hash_token(token: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class Grant:
+    """What a session may do in one exposed room: a subset of PERMISSIONS."""
+
     room_id: str  # exposure id
-    read: bool
-    post: bool
+    permissions: frozenset[str]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.permissions, frozenset):
+            raise ValueError("permissions must be a frozenset")
+        unknown = self.permissions.difference(PERMISSIONS)
+        if unknown:
+            raise ValueError(f"unknown permissions {sorted(unknown)}")
+
+    def allows(self, permission: str) -> bool:
+        return permission in self.permissions
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,15 +218,20 @@ class SessionStore:
             return list(self._sessions.values())
 
 
+def exposure_permissions(exposure: dict) -> frozenset[str]:
+    """Permissions the config allows on an exposed room (only flags that are really True)."""
+    return frozenset(p for p in PERMISSIONS if exposure.get(PERMISSION_CONFIG_KEYS[p]) is True)
+
+
 def effective_grant(grant: Grant | None, exposure: dict | None) -> Grant | None:
-    """Intersect a session grant with the current config exposure."""
+    """Intersect a session grant with the current config exposure; None when nothing
+    is left."""
     if grant is None or exposure is None:
         return None
-    read = grant.read and exposure.get("leer") is True
-    post = grant.post and exposure.get("publicar") is True
-    if not (read or post):
+    permissions = grant.permissions & exposure_permissions(exposure)
+    if not permissions:
         return None
-    return Grant(grant.room_id, read, post)
+    return Grant(grant.room_id, permissions)
 
 
 class LoginGuard:

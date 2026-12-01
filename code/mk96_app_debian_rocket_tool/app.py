@@ -55,6 +55,7 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     PostRateLimiter,
     SessionOptions,
     SessionStore,
+    exposure_permissions,
     utc_now,
 )
 from mk96_app_debian_rocket_tool.local_api_window import describe_session, describe_session_short
@@ -855,7 +856,7 @@ class Application:
             self._new_session_dialog.present()
             return
         api = self._api_settings()
-        exposures = [e for e in api["salas"] if e["leer"] is True or e["publicar"] is True]
+        exposures = [e for e in api["salas"] if exposure_permissions(e)]
         if not exposures:
             notify_error("No se puede crear la sesión", "No hay salas expuestas en la API local.")
             return

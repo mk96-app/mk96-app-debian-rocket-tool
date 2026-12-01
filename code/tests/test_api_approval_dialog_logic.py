@@ -10,7 +10,14 @@ from mk96_app_debian_rocket_tool.local_api_routes import SessionRequestOptions
 from mk96_app_debian_rocket_tool.local_api_sessions import Grant
 
 
-def _exposure(exposure_id: str, leer: bool, publicar: bool) -> dict:
+def _exposure(
+    exposure_id: str,
+    leer: bool,
+    publicar: bool,
+    editar: bool = False,
+    borrar: bool = False,
+    limpiar: bool = False,
+) -> dict:
     return {
         "id": exposure_id,
         "servidor_id": "srv",
@@ -19,16 +26,24 @@ def _exposure(exposure_id: str, leer: bool, publicar: bool) -> dict:
         "nombre": f"sala-{exposure_id}",
         "leer": leer,
         "publicar": publicar,
+        "editar": editar,
+        "borrar": borrar,
+        "limpiar": limpiar,
     }
+
+
+READ, POST = frozenset({"READ"}), frozenset({"POST"})
+READ_POST = READ | POST
+NONE = frozenset()
 
 
 @pytest.mark.parametrize(
     "leer, publicar, selected, expected",
     [
-        (True, False, (True, True), Grant("a", True, False)),
-        (False, True, (True, True), Grant("a", False, True)),
-        (True, True, (True, False), Grant("a", True, False)),
-        (True, True, (True, True), Grant("a", True, True)),
+        (True, False, READ_POST, Grant("a", READ)),
+        (False, True, READ_POST, Grant("a", POST)),
+        (True, True, READ, Grant("a", READ)),
+        (True, True, READ_POST, Grant("a", READ_POST)),
     ],
 )
 def test_selection_clipped_to_config(leer, publicar, selected, expected):
@@ -39,9 +54,9 @@ def test_selection_clipped_to_config(leer, publicar, selected, expected):
 @pytest.mark.parametrize(
     "leer, publicar, selected",
     [
-        (True, True, (False, False)),
-        (True, False, (False, True)),
-        (False, False, (True, True)),
+        (True, True, NONE),
+        (True, False, POST),
+        (False, False, READ_POST),
     ],
 )
 def test_rooms_with_nothing_selected_are_dropped(leer, publicar, selected):
@@ -50,6 +65,22 @@ def test_rooms_with_nothing_selected_are_dropped(leer, publicar, selected):
 
 def test_selection_missing_room_is_dropped():
     assert grants_from_selection([_exposure("a", True, True)], {}) == {}
+
+
+def test_selection_of_new_permissions_clipped_to_config():
+    exposure = _exposure("a", False, False, editar=True, borrar=False, limpiar=True)
+    selection = {"a": frozenset({"READ", "EDIT", "DELETE", "CLEAN"})}
+    assert grants_from_selection([exposure], selection) == {
+        "a": Grant("a", frozenset({"EDIT", "CLEAN"}))
+    }
+
+
+def test_initial_selection_ticks_allowed_new_permissions():
+    exposure = _exposure("a", True, False, editar=True, borrar=True, limpiar=False)
+    assert _initial([exposure], NOTHING)["checks"] == {"a": frozenset({"READ", "EDIT", "DELETE"})}
+    wanted = frozenset({"POST", "DELETE", "CLEAN"})
+    requested = SessionRequestOptions(None, None, wanted, None, False)
+    assert _initial([exposure], requested)["checks"] == {"a": frozenset({"DELETE"})}
 
 
 @pytest.mark.parametrize(
@@ -99,7 +130,7 @@ def test_initial_selection_without_request_uses_owner_defaults_and_allowed_ticks
     exposures = [_exposure("a", True, True), _exposure("b", True, False)]
     result = _initial(exposures, NOTHING)
     assert result == {
-        "checks": {"a": (True, True), "b": (True, False)},
+        "checks": {"a": READ_POST, "b": READ},
         "template_id": "t1",
         "ttl_hours": 8,
         "max_read": 500,
@@ -110,20 +141,20 @@ def test_initial_selection_without_request_uses_owner_defaults_and_allowed_ticks
 def test_initial_selection_requested_read_only_leaves_post_unticked():
     requested = SessionRequestOptions(None, None, frozenset({"READ"}), None, False)
     result = _initial([_exposure("a", True, True)], requested)
-    assert result["checks"] == {"a": (True, False)}
+    assert result["checks"] == {"a": READ}
     assert result["requested"] == {**NOTHING_FLAGGED, "permissions": True}
 
 
 def test_initial_selection_requested_post_on_read_only_room_is_not_ticked():
     requested = SessionRequestOptions(None, None, frozenset({"POST"}), None, False)
     result = _initial([_exposure("a", True, False)], requested)
-    assert result["checks"] == {"a": (False, False)}
+    assert result["checks"] == {"a": NONE}
 
 
 def test_initial_selection_requested_empty_permissions_ticks_nothing():
     requested = SessionRequestOptions(None, None, frozenset(), None, False)
     result = _initial([_exposure("a", True, True)], requested)
-    assert result["checks"] == {"a": (False, False)}
+    assert result["checks"] == {"a": NONE}
     assert result["requested"]["permissions"] is True
 
 

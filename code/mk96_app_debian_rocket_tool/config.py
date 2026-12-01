@@ -28,6 +28,9 @@ API_DEFAULT_TTL_HOURS = 8
 API_READ_LIMIT_OPTIONS = (100, 500, 1000)
 API_DEFAULT_READ_LIMIT = 500
 API_DEFAULT_ROOM_TYPE = "c"
+# Per-room permission flags of an exposed room, in the order of
+# local_api_sessions.PERMISSIONS (READ, POST, EDIT, DELETE, CLEAN).
+API_PERMISSION_KEYS = ("leer", "publicar", "editar", "borrar", "limpiar")
 
 
 def default_config() -> dict:
@@ -76,8 +79,7 @@ def normalize_exposure(raw: dict) -> dict:
         "room_id": raw["room_id"],
         "room_type": raw.get("room_type") or API_DEFAULT_ROOM_TYPE,
         "nombre": raw.get("nombre", ""),
-        "leer": raw.get("leer") is True,
-        "publicar": raw.get("publicar") is True,
+        **{key: raw.get(key) is True for key in API_PERMISSION_KEYS},
     }
 
 
@@ -255,11 +257,18 @@ def remove_server_exposures(config: dict, servidor_id: str) -> None:
     ]
 
 
-def set_exposure_permissions(config: dict, exposure_id: str, leer: bool, publicar: bool) -> None:
+def set_exposure_permissions(config: dict, exposure_id: str, flags: dict[str, bool]) -> None:
+    """Set some permission flags of an exposed room (keys from API_PERMISSION_KEYS); the
+    flags not given keep their value. Unknown keys or non-bool values raise ValueError
+    before anything changes."""
+    for key, value in flags.items():
+        if key not in API_PERMISSION_KEYS:
+            raise ValueError(f"unknown permission flag {key!r}")
+        if not isinstance(value, bool):
+            raise ValueError(f"permission flag {key!r} must be a bool")
     exposure = find_exposure(config, exposure_id)
     if exposure is not None:
-        exposure["leer"] = leer
-        exposure["publicar"] = publicar
+        exposure.update(flags)
 
 
 def find_template(config: dict, template_id: str) -> dict | None:

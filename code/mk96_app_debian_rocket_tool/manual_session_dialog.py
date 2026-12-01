@@ -21,6 +21,7 @@ from mk96_app_debian_rocket_tool.api_approval_dialog import (
     build_rooms_section,
     grants_from_selection,
     selected_options,
+    selection_from_checks,
 )
 from mk96_app_debian_rocket_tool.config import API_READ_LIMIT_OPTIONS, API_TTL_HOURS_OPTIONS
 from mk96_app_debian_rocket_tool.local_api_sessions import (
@@ -34,11 +35,10 @@ logger = logging.getLogger(__name__)
 SAVE_NOTE = "Guárdalo: también podrás copiarlo desde la bandeja mientras la sesión exista."
 
 
-def can_create(client_name: str, selection: dict[str, tuple[bool, bool]]) -> bool:
-    """True when the client name is valid and at least one permission is ticked."""
-    return sanitize_client_name(client_name) is not None and any(
-        read or post for read, post in selection.values()
-    )
+def can_create(client_name: str, selection: dict[str, frozenset[str]]) -> bool:
+    """True when the client name is valid and at least one permission is ticked in any
+    room (`selection`: {exposure id: ticked permissions})."""
+    return sanitize_client_name(client_name) is not None and any(selection.values())
 
 
 class NewSessionDialog(Gtk.Dialog):
@@ -78,11 +78,11 @@ class NewSessionDialog(Gtk.Dialog):
         self._form.pack_start(name_row, False, False, 0)
 
         self._checks = build_rooms_section(
-            self._form, exposures, {e["id"]: (False, False) for e in exposures}
+            self._form, exposures, {e["id"]: frozenset() for e in exposures}
         )
-        for read, post in self._checks.values():
-            read.connect("toggled", self._on_input_changed)
-            post.connect("toggled", self._on_input_changed)
+        for row_checks in self._checks.values():
+            for check in row_checks.values():
+                check.connect("toggled", self._on_input_changed)
 
         options = Gtk.Grid(column_spacing=12, row_spacing=4)
         self._prefix_combo = build_prefix_combo(self._templates, default_template_id)
@@ -137,11 +137,8 @@ class NewSessionDialog(Gtk.Dialog):
         self.show_all()
         self._name_entry.grab_focus()
 
-    def _selection(self) -> dict[str, tuple[bool, bool]]:
-        return {
-            exposure_id: (read.get_active(), post.get_active())
-            for exposure_id, (read, post) in self._checks.items()
-        }
+    def _selection(self) -> dict[str, frozenset[str]]:
+        return selection_from_checks(self._checks)
 
     def _on_input_changed(self, *_args) -> None:
         self._create_button.set_sensitive(

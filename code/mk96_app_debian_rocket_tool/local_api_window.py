@@ -30,7 +30,13 @@ from mk96_app_debian_rocket_tool.config import (
 )
 from mk96_app_debian_rocket_tool.gtk_helpers import open_room_picker
 from mk96_app_debian_rocket_tool.local_api_server import socket_path
-from mk96_app_debian_rocket_tool.local_api_sessions import Session
+from mk96_app_debian_rocket_tool.local_api_sessions import (
+    PERMISSION_CONFIG_KEYS,
+    PERMISSION_POST,
+    PERMISSION_READ,
+    PERMISSIONS,
+    Session,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +60,9 @@ def describe_session(
     session: Session, exposures_by_id: dict[str, dict], home: str, now: datetime
 ) -> tuple[str, str]:
     """Two lines for the session list: `client   Program · Folder` and
-    `#room (leer, publicar), ... · prefijo <text|sin prefijo> · caduca HH:MM`. A room that
-    is no longer in the config is shown by its id."""
+    `#room (leer, publicar), ... · prefijo <text|sin prefijo> · caduca HH:MM`, each room
+    with its granted permissions in PERMISSIONS order (leer, publicar, editar, borrar,
+    limpiar). A room that is no longer in the config is shown by its id."""
     first = f"{session.client_name}   {session.program}{SESSION_FIELD_SEPARATOR}" + short_path(
         session.cwd, home
     )
@@ -64,7 +71,7 @@ def describe_session(
         exposure = exposures_by_id.get(room_id)
         name = describe_exposure_room(exposure) if exposure is not None else room_id
         permissions = ", ".join(
-            label for label, allowed in (("leer", grant.read), ("publicar", grant.post)) if allowed
+            PERMISSION_CONFIG_KEYS[p] for p in PERMISSIONS if grant.allows(p)
         )
         rooms.append(f"{name} ({permissions})")
     prefix = session.options.prefix_template
@@ -298,16 +305,20 @@ class LocalApiWindow(Gtk.Box):
         label.set_ellipsize(Pango.EllipsizeMode.END)
         row.pack_start(label, True, True, 0)
 
+        read_key = PERMISSION_CONFIG_KEYS[PERMISSION_READ]
+        post_key = PERMISSION_CONFIG_KEYS[PERMISSION_POST]
         read_check = Gtk.CheckButton()
-        read_check.set_active(exposure["leer"])
+        read_check.set_active(exposure[read_key])
         read_check.set_size_request(70, -1)
         post_check = Gtk.CheckButton()
-        post_check.set_active(exposure["publicar"])
+        post_check.set_active(exposure[post_key])
         post_check.set_size_request(70, -1)
 
         def on_permissions_toggled(_widget) -> None:
             set_exposure_permissions(
-                self._config, exposure["id"], read_check.get_active(), post_check.get_active()
+                self._config,
+                exposure["id"],
+                {read_key: read_check.get_active(), post_key: post_check.get_active()},
             )
             self._emit_config_changed()
 

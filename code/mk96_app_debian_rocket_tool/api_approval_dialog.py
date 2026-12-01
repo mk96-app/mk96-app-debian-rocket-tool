@@ -1,7 +1,8 @@
 """Approval dialog for local API sessions.
 
 The app opens it (main thread, via GLib.idle_add) when a local program asks for a
-session: the owner allows or denies it and picks which exposed rooms it can read/post.
+session: the owner allows or denies it and picks which exposed rooms it can use, and
+with which permissions.
 It only collects the decision; creating the session is up to whoever opens it.
 """
 
@@ -15,13 +16,14 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk, Pango
 
 from mk96_app_debian_rocket_tool.config import API_READ_LIMIT_OPTIONS, API_TTL_HOURS_OPTIONS
-from mk96_app_debian_rocket_tool.local_api_routes import (
+from mk96_app_debian_rocket_tool.local_api_routes import ApprovalRequest, SessionRequestOptions
+from mk96_app_debian_rocket_tool.local_api_sessions import (
     PERMISSION_POST,
     PERMISSION_READ,
-    ApprovalRequest,
-    SessionRequestOptions,
+    Grant,
+    SessionOptions,
+    exposure_permissions,
 )
-from mk96_app_debian_rocket_tool.local_api_sessions import Grant, SessionOptions
 
 logger = logging.getLogger(__name__)
 
@@ -35,20 +37,21 @@ UNKNOWN_FOLDER = "desconocida"
 NO_PREFIX_LABEL = "Sin prefijo"
 REQUESTED_MARK = "(solicitado)"
 TEMPLATE_MAX_CHARS = 40  # the template combo ellipsizes past this, so it never widens the dialog
+# Permission columns of the rooms grids (name, header). A permission without a column is
+# never ticked from a grid.
+GRID_PERMISSIONS = ((PERMISSION_READ, "Leer"), (PERMISSION_POST, "Publicar"))
 
 
 def grants_from_selection(
-    exposures: list[dict], selection: dict[str, tuple[bool, bool]]
+    exposures: list[dict], selection: dict[str, frozenset[str]]
 ) -> dict[str, Grant]:
-    """Grants (by exposure id) for what the owner ticked, clipped to what the config
-    allows (`leer`/`publicar`); rooms left with neither permission are dropped."""
+    """Grants (by exposure id) for what the owner ticked ({exposure id: permissions}),
+    clipped to what the config allows; rooms left with no permission are dropped."""
     grants: dict[str, Grant] = {}
     for exposure in exposures:
-        wants_read, wants_post = selection.get(exposure["id"], (False, False))
-        read = bool(wants_read and exposure["leer"])
-        post = bool(wants_post and exposure["publicar"])
-        if read or post:
-            grants[exposure["id"]] = Grant(exposure["id"], read, post)
+        permissions = selection.get(exposure["id"], frozenset()) & exposure_permissions(exposure)
+        if permissions:
+            grants[exposure["id"]] = Grant(exposure["id"], permissions)
     return grants
 
 
@@ -61,7 +64,7 @@ def initial_selection(
     """Initial values of the popup: what the client requested, else the owner's
     defaults (`defaults`: "template_id", "ttl_hours", "max_read").
 
-    Returns "checks" ({exposure id: (read, post)}), "template_id", "ttl_hours",
+    Returns "checks" ({exposure id: frozenset of permissions}), "template_id", "ttl_hours",
     "max_read" and "requested" ({"template", "ttl_hours", "max_read", "permissions":
     bool}) telling which values came from the request, to mark them in the popup.
     Requested permissions apply to every room, clipped to what it allows; without them
@@ -70,10 +73,8 @@ def initial_selection(
     perms = requested.permissions
     checks = {}
     for exposure in exposures:
-        read, post = bool(exposure["leer"]), bool(exposure["publicar"])
-        if perms is not None:
-            read, post = read and PERMISSION_READ in perms, post and PERMISSION_POST in perms
-        checks[exposure["id"]] = (read, post)
+        allowed = exposure_permissions(exposure)
+        checks[exposure["id"]] = allowed if perms is None else allowed & perms
     template_flag = requested.template_requested and (
         requested.template_id is None or requested.template_id in template_ids
     )
@@ -119,49 +120,43 @@ def options_from_selection(
 def build_rooms_section(
     box: Gtk.Box,
     exposures: list[dict],
-    checks: dict[str, tuple[bool, bool]],
+    checks: dict[str, frozenset[str]],
     title_markup: str = "<b>Salas</b>",
-) -> dict[str, tuple[Gtk.CheckButton, Gtk.CheckButton]]:
+) -> dict[str, dict[str, Gtk.CheckButton]]:
     """Pack the rooms table into `box`: a fixed header (outside the scrolled area so it
-    stays visible) and one row per exposure with Leer/Publicar checkboxes, starting at
-    `checks` ({exposure id: (read, post)}); permissions the config forbids are
-    insensitive. Returns {exposure id: (read check, post check)}."""
-    # Size groups keep the header's "Leer" / "Publicar" columns aligned with the
-    # checkboxes below.
-    read_column = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
-    post_column = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+    stays visible) and one row per exposure with a checkbox per GRID_PERMISSIONS column,
+    starting at `checks` ({exposure id: permissions}); permissions the config forbids
+    are insensitive. Returns {exposure id: {permission: check}}, see selection_from_checks."""
+    # One size group per column keeps the header titles aligned with the checkboxes below.
+    columns = [Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL) for _ in GRID_PERMISSIONS]
     header = Gtk.Grid(column_spacing=12)
     header_name = _markup_label(title_markup)
     header_name.set_hexpand(True)
-    header_read = _markup_label("<b>Leer</b>")
-    header_post = _markup_label("<b>Publicar</b>")
-    for column_title in (header_read, header_post):
-        column_title.set_xalign(0.5)
     header.attach(header_name, 0, 0, 1, 1)
-    header.attach(header_read, 1, 0, 1, 1)
-    header.attach(header_post, 2, 0, 1, 1)
-    read_column.add_widget(header_read)
-    post_column.add_widget(header_post)
+    for index, ((_permission, title), column) in enumerate(zip(GRID_PERMISSIONS, columns)):
+        column_title = _markup_label(f"<b>{title}</b>")
+        column_title.set_xalign(0.5)
+        header.attach(column_title, index + 1, 0, 1, 1)
+        column.add_widget(column_title)
     box.pack_start(header, False, False, 0)
 
-    result: dict[str, tuple[Gtk.CheckButton, Gtk.CheckButton]] = {}
+    result: dict[str, dict[str, Gtk.CheckButton]] = {}
     grid = Gtk.Grid(column_spacing=12, row_spacing=4)
     for row, exposure in enumerate(exposures):
         name = Gtk.Label(label=exposure["nombre"], xalign=0)
         name.set_hexpand(True)
-        read = Gtk.CheckButton()
-        post = Gtk.CheckButton()
-        allowed = (exposure["leer"], exposure["publicar"])
-        for check, on, ok in zip((read, post), checks[exposure["id"]], allowed):
-            check.set_halign(Gtk.Align.CENTER)
-            check.set_active(on)
-            check.set_sensitive(bool(ok))
         grid.attach(name, 0, row, 1, 1)
-        grid.attach(read, 1, row, 1, 1)
-        grid.attach(post, 2, row, 1, 1)
-        read_column.add_widget(read)
-        post_column.add_widget(post)
-        result[exposure["id"]] = (read, post)
+        allowed = exposure_permissions(exposure)
+        row_checks: dict[str, Gtk.CheckButton] = {}
+        for index, ((permission, _title), column) in enumerate(zip(GRID_PERMISSIONS, columns)):
+            check = Gtk.CheckButton()
+            check.set_halign(Gtk.Align.CENTER)
+            check.set_active(permission in checks[exposure["id"]])
+            check.set_sensitive(permission in allowed)
+            grid.attach(check, index + 1, row, 1, 1)
+            column.add_widget(check)
+            row_checks[permission] = check
+        result[exposure["id"]] = row_checks
     scroll = Gtk.ScrolledWindow()
     scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
     scroll.set_propagate_natural_height(True)
@@ -169,6 +164,16 @@ def build_rooms_section(
     scroll.add(grid)
     box.pack_start(scroll, False, False, 0)
     return result
+
+
+def selection_from_checks(
+    checks: dict[str, dict[str, Gtk.CheckButton]],
+) -> dict[str, frozenset[str]]:
+    """{exposure id: ticked permissions} from the checkboxes of build_rooms_section."""
+    return {
+        exposure_id: frozenset(p for p, check in row.items() if check.get_active())
+        for exposure_id, row in checks.items()
+    }
 
 
 def build_prefix_combo(templates: list[dict], template_id: str | None) -> Gtk.ComboBoxText:
@@ -355,10 +360,7 @@ class ApprovalDialog(Gtk.Dialog):
 
     def _on_response(self, _dialog, response_id: int) -> None:
         if response_id == Gtk.ResponseType.OK:
-            selection = {
-                exposure_id: (read.get_active(), post.get_active())
-                for exposure_id, (read, post) in self._checks.items()
-            }
+            selection = selection_from_checks(self._checks)
             self._finish(
                 DECISION_ALLOWED,
                 grants_from_selection(self._exposures, selection),

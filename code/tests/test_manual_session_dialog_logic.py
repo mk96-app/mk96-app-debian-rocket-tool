@@ -6,13 +6,14 @@ from mk96_app_debian_rocket_tool.manual_session_dialog import can_create
 @pytest.mark.parametrize(
     ("name", "selection", "expected"),
     [
-        ("my-tool", {"a": (True, False)}, True),
-        ("my-tool", {"a": (False, False), "b": (False, True)}, True),
-        ("", {"a": (True, True)}, False),
-        ("   ", {"a": (True, True)}, False),
-        ("bad/name!", {"a": (True, True)}, False),
-        ("my-tool", {"a": (False, False)}, False),
+        ("my-tool", {"a": frozenset({"READ"})}, True),
+        ("my-tool", {"a": frozenset(), "b": frozenset({"POST"})}, True),
+        ("", {"a": frozenset({"READ", "POST"})}, False),
+        ("   ", {"a": frozenset({"READ", "POST"})}, False),
+        ("bad/name!", {"a": frozenset({"READ", "POST"})}, False),
+        ("my-tool", {"a": frozenset()}, False),
         ("my-tool", {}, False),
+        ("my-tool", {"a": frozenset({"CLEAN"})}, True),
     ],
 )
 def test_can_create(name, selection, expected):

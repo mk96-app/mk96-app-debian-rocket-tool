@@ -332,7 +332,7 @@ def test_remove_and_set_permissions():
     config = default_config()
     room = {"room_id": "r1", "nombre": "general", "tipo": "c", "descripcion": ""}
     exposure = add_exposure(config, "s1", room)
-    set_exposure_permissions(config, exposure["id"], True, False)
+    set_exposure_permissions(config, exposure["id"], {"leer": True, "publicar": False})
     found = find_exposure(config, exposure["id"])
     assert found["leer"] is True and found["publicar"] is False
     remove_exposure(config, exposure["id"])
@@ -508,3 +508,74 @@ def test_parse_config_hand_edited_templates_never_crash(api_local):
     assert len(ids) == len(set(ids))
     default = section["plantilla_defecto"]
     assert default is None or default in ids
+
+
+NEW_PERMISSION_KEYS = ("editar", "borrar", "limpiar")
+
+
+def test_old_exposure_loads_new_permissions_false():
+    raw = yaml.safe_dump(
+        {
+            "api_local": {
+                "salas": [
+                    {
+                        "id": "e1",
+                        "servidor_id": "s1",
+                        "room_id": "r1",
+                        "nombre": "general",
+                        "leer": True,
+                        "publicar": True,
+                    }
+                ]
+            }
+        }
+    )
+    exposure = parse_config(raw)["api_local"]["salas"][0]
+    assert exposure["leer"] is True and exposure["publicar"] is True
+    assert all(exposure[key] is False for key in NEW_PERMISSION_KEYS)
+
+
+@pytest.mark.parametrize(
+    "value, expected", [(True, True), (False, False), ("true", False), (1, False), (None, False)]
+)
+def test_new_permission_flags_strict_booleans(value, expected):
+    from mk96_app_debian_rocket_tool.config import normalize_exposure
+
+    exposure = normalize_exposure(
+        {"servidor_id": "s1", "room_id": "r1", **{key: value for key in NEW_PERMISSION_KEYS}}
+    )
+    assert all(exposure[key] is expected for key in NEW_PERMISSION_KEYS)
+
+
+def test_new_permission_flags_survive_a_save_and_load():
+    config = default_config()
+    exposure = add_exposure(config, "s1", {"room_id": "r1", "nombre": "general", "tipo": "c"})
+    assert all(exposure[key] is False for key in NEW_PERMISSION_KEYS)
+    set_exposure_permissions(config, exposure["id"], {"editar": True, "limpiar": True})
+    loaded = parse_config(serialize_config(config))["api_local"]["salas"][0]
+    assert {key: loaded[key] for key in ("leer", "publicar", *NEW_PERMISSION_KEYS)} == {
+        "leer": False,
+        "publicar": False,
+        "editar": True,
+        "borrar": False,
+        "limpiar": True,
+    }
+
+
+def test_set_exposure_permissions_only_changes_given_flags():
+    config = default_config()
+    exposure = add_exposure(config, "s1", {"room_id": "r1", "nombre": "general", "tipo": "c"})
+    set_exposure_permissions(config, exposure["id"], {"borrar": True})
+    set_exposure_permissions(config, exposure["id"], {"leer": True, "publicar": False})
+    assert exposure["borrar"] is True and exposure["leer"] is True
+
+
+@pytest.mark.parametrize(
+    "flags", [{"admin": True}, {"Leer": True}, {"editar": 1}, {"borrar": "true"}]
+)
+def test_set_exposure_permissions_rejects_unknown_keys_and_non_booleans(flags):
+    config = default_config()
+    exposure = add_exposure(config, "s1", {"room_id": "r1", "nombre": "general", "tipo": "c"})
+    with pytest.raises(ValueError):
+        set_exposure_permissions(config, exposure["id"], flags)
+    assert all(exposure[key] is False for key in ("leer", "publicar", *NEW_PERMISSION_KEYS))

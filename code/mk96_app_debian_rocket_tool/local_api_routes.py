@@ -26,6 +26,9 @@ from mk96_app_debian_rocket_tool.config import (
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     LOGIN_LOCKED,
     LOGIN_PENDING,
+    PERMISSION_POST,
+    PERMISSION_READ,
+    PERMISSIONS,
     POST_LIMIT_PER_WINDOW,
     Grant,
     LoginGuard,
@@ -35,6 +38,7 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     SessionStore,
     describe_program,
     effective_grant,
+    exposure_permissions,
     render_prefix,
     sanitize_client_name,
 )
@@ -48,8 +52,6 @@ APPROVAL_TIMEOUT_S = 60
 JSON_TYPE = "application/json"
 PROBLEM_TYPE = "application/problem+json"
 ROOM_ID_PARAM = "{roomId}"
-PERMISSION_READ = "READ"
-PERMISSION_POST = "POST"
 DECISION_ALLOWED = "ALLOWED"
 DECISION_DENIED = "DENIED"
 REFUSED_DECISIONS = (DECISION_DENIED, "TIMEOUT")
@@ -292,11 +294,11 @@ def parse_requested_options(body: dict, settings: dict) -> SessionRequestOptions
     permissions = None
     if "permissions" in body:
         raw = body["permissions"]
-        valid = (PERMISSION_READ, PERMISSION_POST)
-        if isinstance(raw, list) and all(p in valid for p in raw):
+        if isinstance(raw, list) and all(p in PERMISSIONS for p in raw):
             permissions = frozenset(raw)
         else:
-            invalid("permissions", 'permissions must be a list of "READ" and/or "POST".')
+            names = ", ".join(f'"{p}"' for p in PERMISSIONS)
+            invalid("permissions", f"permissions must be a list of names from {names}.")
 
     template_requested = "prefixTemplateId" in body
     template_id = body.get("prefixTemplateId")
@@ -326,7 +328,8 @@ def _has_effective_grant(grants: dict[str, Grant], exposures: list[dict]) -> boo
 
 
 def _permissions(grant: Grant) -> list[str]:
-    return [p for p, ok in ((PERMISSION_READ, grant.read), (PERMISSION_POST, grant.post)) if ok]
+    """The grant's permissions in PERMISSIONS order (stable JSON)."""
+    return [p for p in PERMISSIONS if grant.allows(p)]
 
 
 class LocalApiRoutes:
@@ -430,7 +433,7 @@ class LocalApiRoutes:
         grant = effective_grant(session.grants.get(room_id), exposure)
         if grant is None:
             raise _Problem(404, "Room not found.")
-        if permission not in _permissions(grant):
+        if not grant.allows(permission):
             raise _Problem(403, f"This session has no {permission} permission on this room.")
         return exposure
 
@@ -547,9 +550,7 @@ class LocalApiRoutes:
             message = "clientName must be 1-32 letters, digits, spaces, '.', '-' or '_'."
             raise _Problem(400, message, errors=[{"field": "clientName", "message": message}])
         requested = parse_requested_options(data, settings)
-        exposures = [
-            dict(e) for e in settings["salas"] if e["leer"] is True or e["publicar"] is True
-        ]
+        exposures = [dict(e) for e in settings["salas"] if exposure_permissions(e)]
         if not exposures:
             raise _Problem(403, "No rooms are exposed to the local API.", code=CODE_NO_ROOMS)
         state, retry_after = self._login_guard.try_begin()

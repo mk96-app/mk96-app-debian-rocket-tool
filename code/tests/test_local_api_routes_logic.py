@@ -16,6 +16,7 @@ from mk96_app_debian_rocket_tool.local_api_routes import (
     parse_requested_options,
 )
 from mk96_app_debian_rocket_tool.local_api_sessions import (
+    PERMISSIONS,
     Grant,
     LoginGuard,
     PostRateLimiter,
@@ -28,7 +29,7 @@ START = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
 SOCKET = "/run/user/1000/mk96-rocket-tool/api.sock"
 PROBLEM = "application/problem+json"
 ROBOT_TEMPLATE = "🤖 [{cliente}] "
-GRANTS = {"r1": Grant("r1", True, True), "r2": Grant("r2", True, False)}
+GRANTS = {"r1": Grant("r1", frozenset({"READ", "POST"})), "r2": Grant("r2", frozenset({"READ"}))}
 
 
 def _options(ttl_hours=8, max_read=100, prefix_template=ROBOT_TEMPLATE):
@@ -74,7 +75,7 @@ class FakeRooms:
         return {"id": "m1", "ts": "2026-11-30T12:00:00.000Z"}
 
 
-def _exposure(exp_id, leer=True, publicar=True):
+def _exposure(exp_id, leer=True, publicar=True, editar=False, borrar=False, limpiar=False):
     return {
         "id": exp_id,
         "servidor_id": "srv1",
@@ -83,6 +84,9 @@ def _exposure(exp_id, leer=True, publicar=True):
         "nombre": f"room-{exp_id}",
         "leer": leer,
         "publicar": publicar,
+        "editar": editar,
+        "borrar": borrar,
+        "limpiar": limpiar,
     }
 
 
@@ -248,8 +252,8 @@ def test_login_without_exposed_rooms_403_NO_ROOMS_and_guard_free():
     "grants",
     [
         {},
-        {"r1": Grant("r1", False, False)},
-        {"r3": Grant("r3", True, True)},  # not exposed in config
+        {"r1": Grant("r1", frozenset())},
+        {"r3": Grant("r3", frozenset({"READ", "POST"}))},  # not exposed in config
     ],
 )
 def test_login_allowed_without_effective_grants_403_DENIED(grants):
@@ -344,6 +348,35 @@ def test_rooms_lists_only_effective_grants():
             }
         ]
     }
+
+
+def test_rooms_json_lists_permissions_in_order():
+    granted = frozenset({"CLEAN", "POST", "DELETE", "READ", "EDIT"})
+    env = Env(approval=lambda *_: ("ALLOWED", {"r1": Grant("r1", granted)}, _options()))
+    env.settings["salas"] = [_exposure("r1", editar=True, borrar=True, limpiar=True)]
+    login = env.call("POST", "/v1/sessions", {"clientName": "x"})
+    assert login.status == 201
+    assert login.body["rooms"][0]["permissions"] == list(PERMISSIONS)
+    token = login.body["token"]
+    rooms = env.call("GET", "/v1/rooms", token=token).body["items"]
+    assert rooms[0]["permissions"] == ["READ", "POST", "EDIT", "DELETE", "CLEAN"]
+    current = env.call("GET", "/v1/sessions/current", token=token).body["rooms"]
+    assert current[0]["permissions"] == list(PERMISSIONS)
+    # The owner unticks Editar in the tab: it disappears at once, order kept.
+    env.settings["salas"] = [_exposure("r1", editar=False, borrar=True, limpiar=True)]
+    rooms = env.call("GET", "/v1/rooms", token=token).body["items"]
+    assert rooms[0]["permissions"] == ["READ", "POST", "DELETE", "CLEAN"]
+
+
+def test_room_exposed_only_with_new_permissions_counts_as_exposed():
+    granted = {"r1": Grant("r1", frozenset({"DELETE"}))}
+    env = Env(approval=lambda *_: ("ALLOWED", granted, _options()))
+    env.settings["salas"] = [_exposure("r1", leer=False, publicar=False, borrar=True)]
+    login = env.call("POST", "/v1/sessions", {"clientName": "x"})
+    assert login.status == 201
+    assert login.body["rooms"][0]["permissions"] == ["DELETE"]
+    token = login.body["token"]
+    _assert_problem(env.call("GET", "/v1/rooms/r1/messages", token=token), 403)
 
 
 def test_room_removed_from_config_becomes_404():
@@ -585,6 +618,14 @@ def test_parse_requested_options_valid(body, expected):
     assert parse_requested_options(body, TEMPLATE_SETTINGS) == expected
 
 
+def test_requested_permissions_accept_edit_delete_clean():
+    body = {"permissions": ["CLEAN", "EDIT", "DELETE", "READ", "POST"]}
+    requested = parse_requested_options(body, TEMPLATE_SETTINGS)
+    assert requested.permissions == frozenset(PERMISSIONS)
+    only_new = parse_requested_options({"permissions": ["EDIT"]}, TEMPLATE_SETTINGS)
+    assert only_new.permissions == frozenset({"EDIT"})
+
+
 @pytest.mark.parametrize(
     "body, field",
     [
@@ -595,7 +636,8 @@ def test_parse_requested_options_valid(body, expected):
         ({"ttlHours": None}, "ttlHours"),
         ({"pageSizeMax": 200}, "pageSizeMax"),
         ({"pageSizeMax": False}, "pageSizeMax"),
-        ({"permissions": ["DELETE"]}, "permissions"),
+        ({"permissions": ["ADMIN"]}, "permissions"),
+        ({"permissions": ["read"]}, "permissions"),
         ({"permissions": "READ"}, "permissions"),
         ({"permissions": [1]}, "permissions"),
         ({"permissions": None}, "permissions"),
