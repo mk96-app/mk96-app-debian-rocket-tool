@@ -75,3 +75,23 @@ def test_describe_session_short(case):
         expires = (now + timedelta(days=1)).replace(hour=8, minute=5)
         text = describe_session_short("claude-code", expires, now)
         assert text == f"claude-code · caduca {expires:%d/%m} 08:05"
+
+
+def test_template_rows_order_and_flags():
+    from mk96_app_debian_rocket_tool.local_api_window import template_rows
+
+    api_local = {
+        "plantillas": [{"id": "pr", "nombre": "PR bot", "texto": "[PR {cliente}]"}],
+        "plantilla_defecto": "client-bot",
+    }
+    rows = template_rows(api_local)
+    assert rows == [
+        (None, "Sin prefijo", "—", False, False),
+        ("client-bot", "ClientBot 🔒", "🤖 [{cliente}] ", True, False),
+        ("bot", "Bot 🔒", "🤖 ", False, False),
+        ("pr", "PR bot", "[PR {cliente}]", False, True),
+    ]
+    api_local["plantilla_defecto"] = None
+    assert [r[3] for r in template_rows(api_local)] == [True, False, False, False]
+    api_local["plantilla_defecto"] = "gone"
+    assert [r[3] for r in template_rows(api_local)] == [True, False, False, False]

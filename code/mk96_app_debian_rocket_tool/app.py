@@ -196,7 +196,7 @@ class Application:
         # Fresh store per start, so a login approved while stopping cannot survive.
         self._api_sessions: SessionStore | None = None
         self._api_status: str | None = None  # error shown in the tab, None when fine
-        self._api_rows: list[tuple[str, tuple[str, str]]] = []
+        self._api_rows: list[tuple[str, tuple[str, str], bool]] = []
         self._pending_approval: PendingApproval | None = None
         # Bumped on every stop, so approvals queued by a stopped run are refused.
         self._api_generation = 0
@@ -759,7 +759,11 @@ class Application:
         exposures_by_id = {e["id"]: e for e in self._config["api_local"]["salas"]}
         home = os.path.expanduser("~")
         rows = [
-            (session.session_id, describe_session(session, exposures_by_id, home, now))
+            (
+                session.session_id,
+                describe_session(session, exposures_by_id, home, now),
+                session.is_manual,
+            )
             for session in sessions
         ]
         tray_rows = [
