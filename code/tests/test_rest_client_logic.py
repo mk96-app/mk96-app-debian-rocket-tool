@@ -375,3 +375,75 @@ def test_history_before_by_room_type_and_optional_latest(
     monkeypatch.setattr(client, "_request", fake_request)
     assert client.history_before("room1", tipo, count, latest) == expected
     assert calls == [(endpoint, params)]
+
+
+def _capturing_client(monkeypatch, response):
+    client = RestClient("https://chat.example.com", "uid", "tok")
+    calls = []
+
+    def fake_request(method, path, params=None, body=None):
+        calls.append((method, path, params, body))
+        return response
+
+    monkeypatch.setattr(client, "_request", fake_request)
+    return client, calls
+
+
+def test_update_message_posts_chat_update_and_parses_response(monkeypatch):
+    client, calls = _capturing_client(monkeypatch, {
+        "message": {"_id": "m1", "msg": "nuevo", "ts": "t0", "_updatedAt": "t1"}
+    })
+    assert client.update_message("room1", "m1", "nuevo") == {
+        "id": "m1", "ts": "t1", "text": "nuevo"
+    }
+    assert calls == [("POST", "chat.update", None,
+                      {"roomId": "room1", "msgId": "m1", "text": "nuevo"})]
+
+
+def test_update_message_ts_falls_back_to_ts(monkeypatch):
+    client, _ = _capturing_client(monkeypatch, {
+        "message": {"_id": "m1", "msg": "x", "ts": "t0"}
+    })
+    assert client.update_message("r", "m1", "x")["ts"] == "t0"
+
+
+@pytest.mark.parametrize("response", [{}, {"message": None}, {"message": {}}, {"message": "x"}])
+def test_update_message_malformed_response_raises_rest_api_error(monkeypatch, response):
+    client, _ = _capturing_client(monkeypatch, response)
+    with pytest.raises(RestApiError):
+        client.update_message("r", "m1", "x")
+
+
+def test_delete_message_posts_chat_delete(monkeypatch):
+    client, calls = _capturing_client(monkeypatch, {"success": True})
+    assert client.delete_message("room1", "m1") is None
+    assert calls == [("POST", "chat.delete", None, {"roomId": "room1", "msgId": "m1"})]
+
+
+@pytest.mark.parametrize(
+    "response,expected", [({"count": 7}, 7), ({}, 0), ({"count": None}, 0)]
+)
+def test_clean_history_posts_and_returns_count(monkeypatch, response, expected):
+    client, calls = _capturing_client(monkeypatch, response)
+    result = client.clean_history("room1", "2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z", True)
+    assert result == expected
+    assert calls == [("POST", "rooms.cleanHistory", None, {
+        "roomId": "room1",
+        "oldest": "2026-01-01T00:00:00Z",
+        "latest": "2026-02-01T00:00:00Z",
+        "inclusive": True,
+        "excludePinned": True,
+    })]
+
+
+@pytest.mark.parametrize("call", [
+    lambda c: c.update_message("r", "m", "t"),
+    lambda c: c.delete_message("r", "m"),
+    lambda c: c.clean_history("r", "a", "b", False),
+])
+@pytest.mark.parametrize("code,error", [(401, AuthError), (400, RestApiError)])
+def test_new_calls_map_http_errors_like_send_message(monkeypatch, call, code, error):
+    monkeypatch.setattr("urllib.request.urlopen", _raise_http(code))
+    with pytest.raises(error) as exc_info:
+        call(RestClient("https://chat.example.com", "uid", "tok"))
+    assert exc_info.value.status == code

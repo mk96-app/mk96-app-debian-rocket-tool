@@ -265,3 +265,38 @@ class RestClient:
         )
         message = response["message"]
         return {"id": message["_id"], "ts": message["ts"]}
+
+    def update_message(self, room_id: str, message_id: str, text: str) -> dict:
+        """Edit a message (chat.update). Returns its id, new timestamp and text.
+        Raises RestApiError if the response has no usable message."""
+        response = self._request(
+            "POST", "chat.update",
+            body={"roomId": room_id, "msgId": message_id, "text": text},
+        )
+        message = response.get("message")
+        if not isinstance(message, dict) or "_id" not in message:
+            raise RestApiError("malformed chat.update response")
+        ts = message.get("_updatedAt") or message.get("ts")
+        return {"id": message["_id"], "ts": ts, "text": message.get("msg", text)}
+
+    def delete_message(self, room_id: str, message_id: str) -> None:
+        """Delete a message (chat.delete)."""
+        self._request("POST", "chat.delete", body={"roomId": room_id, "msgId": message_id})
+
+    def clean_history(
+        self, room_id: str, oldest: str, latest: str, exclude_pinned: bool
+    ) -> int:
+        """Delete a room's messages between `oldest` and `latest` (inclusive) with
+        rooms.cleanHistory. Returns the number of deleted messages (0 if the server
+        does not report it)."""
+        response = self._request(
+            "POST", "rooms.cleanHistory",
+            body={
+                "roomId": room_id,
+                "oldest": oldest,
+                "latest": latest,
+                "inclusive": True,
+                "excludePinned": exclude_pinned,
+            },
+        )
+        return response.get("count") or 0
