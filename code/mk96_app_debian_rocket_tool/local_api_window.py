@@ -69,7 +69,7 @@ def describe_session(
     second = SESSION_FIELD_SEPARATOR.join(
         (
             ", ".join(rooms),
-            "prefijo " + (prefix if prefix is not None else NO_PREFIX_LABEL.lower()),
+            f"prefijo {prefix.strip()}" if prefix is not None else NO_PREFIX_LABEL.lower(),
             _expiry_text(session.expires_at, now),
         )
     )
@@ -392,6 +392,8 @@ class LocalApiWindow(Gtk.Box):
     def _refresh_templates(self, select_id: str | None = None) -> None:
         """Rebuilds the list and the default combo from the current config."""
         templates = self._config["api_local"]["plantillas"]
+        if select_id is None:
+            select_id = self._selected_template_id()
         self._template_row_ids = {}
         for child in self._templates_list.get_children():
             self._templates_list.remove(child)
