@@ -725,6 +725,8 @@ class Application:
             ConnectionRoomService(self._connections.get),
             lambda request: self._request_approval(request, generation),
             path,
+            # Task 5 wires the confirmation popup; until then every clean is denied.
+            confirm_clean=lambda request: "DENIED",
         )
         server = LocalApiServer(path, lambda request: self._handle_api_request(routes, request))
         try:

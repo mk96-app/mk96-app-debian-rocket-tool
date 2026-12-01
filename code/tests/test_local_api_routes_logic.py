@@ -1,4 +1,5 @@
 import json
+import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -11,10 +12,13 @@ from mk96_app_debian_rocket_tool.local_api_routes import (
     LocalApiRoutes,
     RoomUnavailable,
     SessionRequestOptions,
+    CleanRequest,
     decode_page_token,
     encode_page_token,
+    parse_clean_body,
     parse_requested_options,
 )
+from mk96_app_debian_rocket_tool import local_api_routes
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     PERMISSIONS,
     Grant,
@@ -56,6 +60,9 @@ class FakeRooms:
         self.messages: list[dict] = []
         self.posted: list[tuple[str, str]] = []
         self.history_calls: list[tuple[str, int, str | None]] = []
+        self.edited: list[tuple[str, str, str]] = []
+        self.deleted: list[tuple[str, str]] = []
+        self.cleaned: list[tuple[str, str, str, bool]] = []
         self.error: Exception | None = None
         # Raw cursor when the raw Rocket.Chat page was full but system messages were dropped.
         self.raw_next_latest: str | None = None
@@ -74,6 +81,22 @@ class FakeRooms:
         self.posted.append((exposure["id"], text))
         return {"id": "m1", "ts": "2026-11-30T12:00:00.000Z"}
 
+    def edit(self, exposure, message_id, text):
+        if self.error:
+            raise self.error
+        self.edited.append((exposure["id"], message_id, text))
+        return {"id": message_id, "ts": "2026-11-30T12:05:00.000Z", "text": text}
+
+    def delete(self, exposure, message_id):
+        if self.error:
+            raise self.error
+        self.deleted.append((exposure["id"], message_id))
+
+    def clean(self, exposure, oldest, latest, exclude_pinned):
+        if self.error:
+            raise self.error
+        self.cleaned.append((exposure["id"], oldest, latest, exclude_pinned))
+
 
 def _exposure(exp_id, leer=True, publicar=True, editar=False, borrar=False, limpiar=False):
     return {
@@ -91,7 +114,7 @@ def _exposure(exp_id, leer=True, publicar=True, editar=False, borrar=False, limp
 
 
 class Env:
-    def __init__(self, approval=None):
+    def __init__(self, approval=None, confirm=None):
         self.clock = FakeClock()
         self.settings = {"activa": True, "salas": [_exposure("r1"), _exposure("r2")]}
         self.rooms = FakeRooms()
@@ -99,6 +122,8 @@ class Env:
         self.sessions = SessionStore(clock=self.clock)
         self.approval_calls: list = []
         self.approval = approval or _allow()
+        self.clean_calls: list[CleanRequest] = []
+        self.confirm = confirm or (lambda _request: "CONFIRMED")
         self.routes = LocalApiRoutes(
             sessions=self.sessions,
             login_guard=self.login_guard,
@@ -107,7 +132,12 @@ class Env:
             room_service=self.rooms,
             request_approval=self._approve,
             socket_path=SOCKET,
+            confirm_clean=self._confirm_clean,
         )
+
+    def _confirm_clean(self, request):
+        self.clean_calls.append(request)
+        return self.confirm(request)
 
     def _approve(self, request):
         self.approval_calls.append(request)
@@ -733,3 +763,329 @@ def test_root_describes_requestable_login_fields_and_templates_endpoint():
         assert name in body["loginBody"]
     assert "/v1/prefix-templates" in text
     assert "last word" in text
+
+
+# --- edit, delete and clean ---------------------------------------------------------
+
+FULL = frozenset(PERMISSIONS)
+MSG = "/v1/rooms/r1/messages/m7"
+CLEAN = "/v1/rooms/r1/messages:clean"
+ACTIONS = [
+    ("PATCH", MSG, {"text": "new"}, "EDIT"),
+    ("DELETE", MSG, None, "DELETE"),
+    ("POST", CLEAN, {}, "CLEAN"),
+]
+
+
+def _full_env(**kwargs):
+    """An Env whose session may do everything in r1 (read/post only in r2)."""
+    env = Env(**kwargs)
+    env.settings["salas"] = [
+        _exposure("r1", editar=True, borrar=True, limpiar=True),
+        _exposure("r2"),
+    ]
+    grants = {"r1": Grant("r1", FULL), "r2": Grant("r2", frozenset({"READ"}))}
+    env.approval = lambda _request: ("ALLOWED", grants, _options())
+    return env
+
+
+def test_edit_reapplies_prefix_and_returns_message():
+    env = _full_env()
+    token = env.login()
+    response = env.call("PATCH", MSG, {"text": "fixed"}, token=token)
+    assert response.status == 200
+    assert response.body == {
+        "id": "m7",
+        "ts": "2026-11-30T12:05:00.000Z",
+        "text": "🤖 [claude-code] fixed",
+    }
+    assert env.rooms.edited == [("r1", "m7", "🤖 [claude-code] fixed")]
+
+
+def test_edit_message_id_is_url_decoded():
+    env = _full_env()
+    token = env.login()
+    env.call("PATCH", "/v1/rooms/r1/messages/a%2Fb", {"text": "x"}, token=token)
+    assert env.rooms.edited[0][1] == "a/b"
+
+
+@pytest.mark.parametrize("body", [{"text": ""}, {"text": "  "}, {}, {"text": 5}])
+def test_edit_empty_text_400(body):
+    env = _full_env()
+    token = env.login()
+    _assert_problem(env.call("PATCH", MSG, body, token=token), 400)
+    assert env.rooms.edited == []
+
+
+def test_delete_returns_204():
+    env = _full_env()
+    token = env.login()
+    response = env.call("DELETE", MSG, token=token)
+    assert response.status == 204 and response.body is None
+    assert env.rooms.deleted == [("r1", "m7")]
+
+
+@pytest.mark.parametrize("method,path,body,permission", ACTIONS)
+def test_action_without_permission_403(method, path, body, permission):
+    env = Env()  # session granted only READ/POST
+    env.settings["salas"] = [_exposure("r1", editar=True, borrar=True, limpiar=True)]
+    token = env.login()
+    response = env.call(method, path, body, token=token)
+    _assert_problem(response, 403)
+    assert permission in response.body["detail"]
+    assert (env.rooms.edited, env.rooms.deleted, env.rooms.cleaned, env.clean_calls) == (
+        [], [], [], []
+    )
+
+
+@pytest.mark.parametrize("method,path,body,permission", ACTIONS)
+def test_action_on_room_not_granted_404(method, path, body, permission):
+    env = _full_env()
+    token = env.login()
+    other = path.replace("/r1/", "/r2/")  # r2 is granted READ only
+    _assert_problem(env.call(method, other, body, token=token), 403)
+    unknown = path.replace("/r1/", "/r9/")
+    _assert_problem(env.call(method, unknown, body, token=token), 404)
+
+
+@pytest.mark.parametrize("method,path,body,permission", ACTIONS)
+def test_owner_unticking_flag_mid_session_403(method, path, body, permission):
+    env = _full_env()
+    token = env.login()
+    env.settings["salas"][0][{"EDIT": "editar", "DELETE": "borrar", "CLEAN": "limpiar"}[permission]] = False
+    _assert_problem(env.call(method, path, body, token=token), 403)
+
+
+@pytest.mark.parametrize("method,path,body,permission", ACTIONS)
+def test_action_needs_token(method, path, body, permission):
+    _assert_problem(_full_env().call(method, path, body), 401)
+
+
+@pytest.mark.parametrize("method,path,body,_permission", ACTIONS[:2])
+def test_server_rejection_422_and_unavailable_503(method, path, body, _permission):
+    env = _full_env()
+    token = env.login()
+    env.rooms.error = RestApiError("message too old", status=400)
+    _assert_problem(env.call(method, path, body, token=token), 422)
+    env.rooms.error = RestApiError("boom", status=500)
+    _assert_problem(env.call(method, path, body, token=token), 502)
+    env.rooms.error = RoomUnavailable("down")
+    _assert_problem(env.call(method, path, body, token=token), 503)
+
+
+def test_clean_server_rejection_422_and_unavailable_503():
+    env = _full_env()
+    token = env.login()
+    env.rooms.error = RestApiError("no permission", status=400)
+    _assert_problem(env.call("POST", CLEAN, {}, token=token), 422)
+    env.rooms.error = RoomUnavailable("down")
+    _assert_problem(env.call("POST", CLEAN, {}, token=token), 503)
+
+
+def test_rate_limiter_counts_edit_and_delete():
+    env = _full_env()
+    token = env.login()
+    for _ in range(60):
+        assert env.call("PATCH", MSG, {"text": "x"}, token=token).status == 200
+    for _ in range(60):
+        assert env.call("DELETE", MSG, token=token).status == 204
+    for method, body in (("PATCH", {"text": "x"}), ("DELETE", None), ("POST", {"text": "x"})):
+        path = "/v1/rooms/r1/messages" if method == "POST" else MSG
+        response = env.call(method, path, body, token=token)
+        _assert_problem(response, 429)
+        assert response.headers["retry-after"] == "60"
+    assert len(env.rooms.edited) == 60 and len(env.rooms.deleted) == 60
+
+
+def test_clean_confirmed_whole_history(monkeypatch):
+    now = datetime(2026, 12, 1, 9, 30, 15, tzinfo=timezone.utc)
+    monkeypatch.setattr(local_api_routes, "utc_now", lambda: now)
+    env = _full_env()
+    token = env.login()
+    response = env.call("POST", CLEAN, token=token, cwd=None, pid=9)
+    assert response.status == 200
+    assert response.body == {
+        "roomId": "r1",
+        "oldest": "1970-01-01T00:00:00Z",
+        "latest": "2026-12-01T09:30:15Z",
+        "excludePinned": True,
+    }
+    assert env.rooms.cleaned == [("r1", "1970-01-01T00:00:00Z", "2026-12-01T09:30:15Z", True)]
+    request = env.clean_calls[0]
+    assert (request.client_name, request.exclude_pinned, request.whole_history) == (
+        "claude-code", True, True
+    )
+    assert request.exposure["id"] == "r1"
+    assert request.program == env.sessions.active()[0].program
+
+
+def test_clean_request_carries_session_origin_and_range():
+    env = _full_env()
+    token = env.login()
+    env.call("POST", "/v1/sessions", {"clientName": "other"})  # unrelated login
+    body = {"oldest": "2026-12-01T00:00:00Z", "latest": "2026-12-05T00:00:00+01:00",
+            "excludePinned": False}
+    response = env.call("POST", CLEAN, body, token=token)
+    assert response.body == {
+        "roomId": "r1",
+        "oldest": "2026-12-01T00:00:00Z",
+        "latest": "2026-12-04T23:00:00Z",
+        "excludePinned": False,
+    }
+    request = env.clean_calls[0]
+    assert request.whole_history is False and request.exclude_pinned is False
+    session = env.sessions.active()[0]
+    assert (request.pid, request.cwd, request.program) == (session.pid, session.cwd, session.program)
+
+
+@pytest.mark.parametrize("decision", ["DENIED", "TIMEOUT"])
+def test_clean_refused_403_with_code_and_nothing_cleaned(decision):
+    env = _full_env(confirm=lambda _request: decision)
+    token = env.login()
+    _assert_problem(env.call("POST", CLEAN, {}, token=token), 403, code=decision)
+    assert env.rooms.cleaned == []
+    # The guard was released: a later clean is asked again.
+    env.confirm = lambda _request: "CONFIRMED"
+    assert env.call("POST", CLEAN, {}, token=token).status == 200
+
+
+def test_clean_unknown_decision_is_500_and_deletes_nothing():
+    env = _full_env(confirm=lambda _request: "MAYBE")
+    token = env.login()
+    _assert_problem(env.call("POST", CLEAN, {}, token=token), 500)
+    assert env.rooms.cleaned == []
+
+
+def test_clean_flag_removed_while_popup_open_deletes_nothing():
+    env = _full_env()
+    token = env.login()
+
+    def confirm(_request):
+        env.settings["salas"][0]["limpiar"] = False
+        return "CONFIRMED"
+
+    env.confirm = confirm
+    _assert_problem(env.call("POST", CLEAN, {}, token=token), 403)
+    assert env.rooms.cleaned == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"oldest": "2026-12-05T00:00:00Z", "latest": "2026-12-01T00:00:00Z"},
+        {"oldest": "yesterday"},
+        {"latest": 5},
+        {"oldest": "2026-12-01T00:00:00"},
+        {"excludePinned": "no"},
+    ],
+)
+def test_clean_bad_body_400_without_popup(body):
+    env = _full_env()
+    token = env.login()
+    response = env.call("POST", CLEAN, body, token=token)
+    _assert_problem(response, 400)
+    assert response.body["errors"]
+    assert env.clean_calls == [] and env.rooms.cleaned == []
+    # A bad request did not take the one-pending-clean slot either.
+    assert env.call("POST", CLEAN, {}, token=token).status == 200
+
+
+def test_second_concurrent_clean_409_and_first_unaffected():
+    entered, release = threading.Event(), threading.Event()
+    env = _full_env()
+    token = env.login()
+
+    def confirm(_request):
+        entered.set()
+        assert release.wait(5)
+        return "CONFIRMED"
+
+    env.confirm = confirm
+    first = []
+    thread = threading.Thread(
+        target=lambda: first.append(env.call("POST", CLEAN, {}, token=token))
+    )
+    thread.start()
+    assert entered.wait(5)
+    _assert_problem(env.call("POST", CLEAN, {}, token=token), 409)
+    assert len(env.clean_calls) == 1 and env.rooms.cleaned == []
+    release.set()
+    thread.join(5)
+    assert first[0].status == 200
+    assert len(env.rooms.cleaned) == 1
+
+
+def test_clean_other_method_405():
+    env = _full_env()
+    token = env.login()
+    response = env.call("GET", CLEAN, token=token)
+    _assert_problem(response, 405)
+    assert response.headers["allow"] == "POST"
+
+
+def test_root_documents_new_routes_and_permissions():
+    response = Env().call("GET", "/v1")
+    body = response.body
+    listed = {(r["method"], r["path"]) for r in body["routes"]}
+    assert {
+        ("PATCH", "/v1/rooms/{roomId}/messages/{messageId}"),
+        ("DELETE", "/v1/rooms/{roomId}/messages/{messageId}"),
+        ("POST", "/v1/rooms/{roomId}/messages:clean"),
+    } <= listed
+    assert list(body["permissions"]) == list(PERMISSIONS)
+    for name in PERMISSIONS:
+        assert f'"{name}"' in body["loginBody"]["permissions"]
+    clean_doc = body["permissions"]["CLEAN"]
+    assert "confirmation" in clean_doc and "ALL" in clean_doc
+    clean_route = next(r for r in body["routes"] if r["path"].endswith(":clean"))
+    assert "confirm" in clean_route["purpose"] and "ALL" in clean_route["purpose"]
+
+
+_NOW = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+
+
+def test_parse_clean_body_defaults_to_whole_history():
+    assert parse_clean_body({}, _NOW) == ("1970-01-01T00:00:00Z", "2026-12-01T10:00:00Z", True, True)
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (
+            {"oldest": "2026-11-01T00:00:00Z", "latest": "2026-11-02T00:00:00Z"},
+            ("2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z", True, False),
+        ),
+        (
+            {"oldest": "2026-11-01T00:00:00Z"},
+            ("2026-11-01T00:00:00Z", "2026-12-01T10:00:00Z", True, False),
+        ),
+        (
+            {"latest": "2026-11-02T00:00:00.500Z", "excludePinned": False},
+            ("1970-01-01T00:00:00Z", "2026-11-02T00:00:00Z", False, False),
+        ),
+        (
+            {"oldest": "2026-11-01T00:00:00Z", "latest": "2026-11-01T00:00:00Z"},
+            ("2026-11-01T00:00:00Z", "2026-11-01T00:00:00Z", True, False),
+        ),
+    ],
+)
+def test_parse_clean_body_explicit(body, expected):
+    assert parse_clean_body(body, _NOW) == expected
+
+
+@pytest.mark.parametrize(
+    "body,fields",
+    [
+        ({"oldest": "2026-12-05T00:00:00Z", "latest": "2026-12-01T00:00:00Z"}, ["oldest"]),
+        ({"oldest": "nope"}, ["oldest"]),
+        ({"latest": None}, ["latest"]),
+        ({"oldest": "2026-12-01"}, ["oldest"]),
+        ({"oldest": "x", "latest": "y", "excludePinned": 1}, ["oldest", "latest", "excludePinned"]),
+        ({"excludePinned": "no"}, ["excludePinned"]),
+    ],
+)
+def test_parse_clean_body_invalid(body, fields):
+    with pytest.raises(local_api_routes._Problem) as caught:
+        parse_clean_body(body, _NOW)
+    assert caught.value.status == 400
+    assert [e["field"] for e in caught.value.errors] == fields

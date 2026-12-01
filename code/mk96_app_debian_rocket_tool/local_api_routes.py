@@ -9,6 +9,7 @@ import base64
 import binascii
 import json
 import logging
+import threading
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -26,6 +27,9 @@ from mk96_app_debian_rocket_tool.config import (
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     LOGIN_LOCKED,
     LOGIN_PENDING,
+    PERMISSION_CLEAN,
+    PERMISSION_DELETE,
+    PERMISSION_EDIT,
     PERMISSION_POST,
     PERMISSION_READ,
     PERMISSIONS,
@@ -41,6 +45,7 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     exposure_permissions,
     render_prefix,
     sanitize_client_name,
+    utc_now,
 )
 from mk96_app_debian_rocket_tool.rest_client import RestApiError
 
@@ -52,6 +57,11 @@ APPROVAL_TIMEOUT_S = 60
 JSON_TYPE = "application/json"
 PROBLEM_TYPE = "application/problem+json"
 ROOM_ID_PARAM = "{roomId}"
+MESSAGE_ID_PARAM = "{messageId}"
+MESSAGE_PATH = f"/v1/rooms/{ROOM_ID_PARAM}/messages/{MESSAGE_ID_PARAM}"
+CLEAN_PATH = f"/v1/rooms/{ROOM_ID_PARAM}/messages:clean"
+CLEAN_CONFIRMED = "CONFIRMED"
+EPOCH_ISO = "1970-01-01T00:00:00Z"
 DECISION_ALLOWED = "ALLOWED"
 DECISION_DENIED = "DENIED"
 REFUSED_DECISIONS = (DECISION_DENIED, "TIMEOUT")
@@ -93,6 +103,31 @@ ROUTES: list[tuple[str, str, str, str]] = [
         "token + POST",
         'Post a message. Body {"text": "..."}. The session prefix (if any) is prepended. '
         "201 {id, ts, text}.",
+    ),
+    (
+        "PATCH",
+        MESSAGE_PATH,
+        "token + EDIT",
+        'Edit a message. Body {"text": "..."}. The session prefix (if any) is prepended, '
+        "as when posting. 200 {id, ts, text}. Counts in the same per-minute limit as posting.",
+    ),
+    (
+        "DELETE",
+        MESSAGE_PATH,
+        "token + DELETE",
+        "Delete a message. 204. Counts in the same per-minute limit as posting.",
+    ),
+    (
+        "POST",
+        CLEAN_PATH,
+        "token + CLEAN",
+        'Clean the room history. Body {"oldest"?, "latest"?, "excludePinned"?}: ISO-8601 '
+        "UTC dates (no dates = the whole history), excludePinned defaults to true. The "
+        "owner must confirm in a popup (up to "
+        f"{APPROVAL_TIMEOUT_S} s) and the messages of ALL members in the range are deleted, "
+        "not only yours; it cannot be undone. 200 {roomId, oldest, latest, excludePinned}; "
+        "refused by the owner: 403 code DENIED; no answer in time: 403 code TIMEOUT; "
+        "another clean waiting: 409.",
     ),
 ]
 
@@ -138,6 +173,12 @@ class RoomService(Protocol):
 
     def post(self, exposure: dict, text: str) -> dict: ...
 
+    def edit(self, exposure: dict, message_id: str, text: str) -> dict: ...
+
+    def delete(self, exposure: dict, message_id: str) -> None: ...
+
+    def clean(self, exposure: dict, oldest: str, latest: str, exclude_pinned: bool) -> None: ...
+
 
 @dataclass(frozen=True, slots=True)
 class SessionRequestOptions:
@@ -172,6 +213,26 @@ class ApprovalRequest:
 
 # Returns (decision, grants, options); options is None unless the decision is ALLOWED.
 ApprovalFn = Callable[[ApprovalRequest], tuple[str, dict[str, Grant], SessionOptions | None]]
+
+
+@dataclass(frozen=True)
+class CleanRequest:
+    """What the owner sees in the clean-room confirmation popup. `oldest` and `latest`
+    are ISO-8601 UTC; `whole_history` is True when the client gave no dates."""
+
+    client_name: str
+    program: str  # friendly name, see describe_program
+    cwd: str | None
+    pid: int
+    exposure: dict
+    oldest: str
+    latest: str
+    exclude_pinned: bool
+    whole_history: bool
+
+
+# Returns "CONFIRMED", "DENIED" or "TIMEOUT"; blocks until the owner decides.
+CleanConfirmFn = Callable[[CleanRequest], str]
 
 
 class _Problem(Exception):
@@ -243,21 +304,25 @@ def _problem_response(problem: _Problem) -> ApiResponse:
     return ApiResponse(problem.status, body, headers)
 
 
-def _match(template: str, path: str) -> str | None:
-    """None if `path` does not fit `template`, else the roomId ('' when there is none)."""
+def _match(template: str, path: str) -> tuple[str, str] | None:
+    """None if `path` does not fit `template`, else (roomId, messageId); '' for a
+    parameter the template does not have."""
     template_parts = template.split("/")
     path_parts = path.split("/")
     if len(template_parts) != len(path_parts):
         return None
-    room_id = ""
+    room_id = message_id = ""
     for expected, actual in zip(template_parts, path_parts):
-        if expected == ROOM_ID_PARAM:
+        if expected in (ROOM_ID_PARAM, MESSAGE_ID_PARAM):
             if not actual:
                 return None
-            room_id = unquote(actual)
+            if expected == ROOM_ID_PARAM:
+                room_id = unquote(actual)
+            else:
+                message_id = unquote(actual)
         elif expected != actual:
             return None
-    return room_id
+    return room_id, message_id
 
 
 def _parse_object(body: bytes) -> dict:
@@ -323,6 +388,51 @@ def parse_requested_options(body: dict, settings: dict) -> SessionRequestOptions
     )
 
 
+def _parse_instant(value: object) -> datetime | None:
+    """An ISO-8601 date-time with an explicit zone ('Z' or an offset), or None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def parse_clean_body(body: dict, now: datetime) -> tuple[str, str, bool, bool]:
+    """Validate a clean request body: (oldest, latest, exclude_pinned, whole_history).
+
+    No dates means the whole history: oldest is the epoch and latest is `now`. A single
+    date leaves the other end open. Any invalid field is a 400 naming every bad field."""
+    errors: list[dict] = []
+
+    def invalid(field: str, message: str) -> None:
+        errors.append({"field": field, "message": message})
+
+    instants: dict[str, datetime | None] = {}
+    for field in ("oldest", "latest"):
+        instants[field] = None
+        if field in body:
+            instants[field] = _parse_instant(body[field])
+            if instants[field] is None:
+                invalid(
+                    field,
+                    f"{field} must be an ISO-8601 date-time with a zone, e.g. {EPOCH_ISO}.",
+                )
+    exclude_pinned = body.get("excludePinned", True)
+    if not isinstance(exclude_pinned, bool):
+        invalid("excludePinned", "excludePinned must be true or false.")
+    oldest, latest = instants["oldest"], instants["latest"]
+    if oldest is not None and latest is not None and oldest > latest:
+        invalid("oldest", "oldest must not be after latest.")
+    if errors:
+        raise _Problem(400, "The clean request is not valid.", errors=errors)
+    whole_history = "oldest" not in body and "latest" not in body
+    oldest_iso = EPOCH_ISO if oldest is None else _iso_utc(oldest)
+    latest_iso = _iso_utc(now if latest is None else latest)
+    return oldest_iso, latest_iso, exclude_pinned, whole_history
+
+
 def _has_effective_grant(grants: dict[str, Grant], exposures: list[dict]) -> bool:
     return any(effective_grant(grants.get(e["id"]), e) is not None for e in exposures)
 
@@ -342,6 +452,7 @@ class LocalApiRoutes:
         room_service: RoomService,
         request_approval: ApprovalFn,
         socket_path: str,
+        confirm_clean: CleanConfirmFn,
     ) -> None:
         self._sessions = sessions
         self._login_guard = login_guard
@@ -350,7 +461,10 @@ class LocalApiRoutes:
         self._rooms = room_service
         self._request_approval = request_approval
         self._socket_path = socket_path
-        self._handlers: dict[tuple[str, str], Callable[[ApiRequest, str], ApiResponse]] = {
+        self._confirm_clean = confirm_clean
+        self._clean_pending = threading.Lock()  # held while a clean awaits the owner
+        # Handlers take (request, room_id) and, on message routes, also the message id.
+        self._handlers: dict[tuple[str, str], Callable[..., ApiResponse]] = {
             ("GET", "/v1"): self._describe,
             ("POST", "/v1/sessions"): self._login,
             ("GET", "/v1/prefix-templates"): self._prefix_templates,
@@ -359,6 +473,9 @@ class LocalApiRoutes:
             ("GET", "/v1/rooms"): self._list_rooms,
             ("GET", f"/v1/rooms/{ROOM_ID_PARAM}/messages"): self._history,
             ("POST", f"/v1/rooms/{ROOM_ID_PARAM}/messages"): self._post,
+            ("PATCH", MESSAGE_PATH): self._edit,
+            ("DELETE", MESSAGE_PATH): self._delete,
+            ("POST", CLEAN_PATH): self._clean,
         }
 
     def handle(self, request: ApiRequest) -> ApiResponse:
@@ -384,11 +501,14 @@ class LocalApiRoutes:
             raise _Problem(413, f"The body exceeds {MAX_BODY_BYTES} bytes.")
         allowed_methods = []
         for method, template, _auth, _purpose in ROUTES:
-            room_id = _match(template, path)
-            if room_id is None:
+            ids = _match(template, path)
+            if ids is None:
                 continue
             if method == request.method:
-                return self._handlers[(method, template)](request, room_id)
+                handler = self._handlers[(method, template)]
+                if MESSAGE_ID_PARAM in template:
+                    return handler(request, *ids)
+                return handler(request, ids[0])
             allowed_methods.append(method)
         if allowed_methods:
             raise _Problem(
@@ -449,7 +569,8 @@ class LocalApiRoutes:
                 "version": "v1",
                 "about": (
                     "Lets approved local programs list the Rocket.Chat rooms the owner "
-                    "exposed, read their history and post messages. Bodies are JSON; "
+                    "exposed, read their history, post, edit and delete messages and, with "
+                    "the owner's confirmation, clean a room. Bodies are JSON; "
                     "errors are application/problem+json (RFC 9457); timestamps ISO-8601 UTC."
                 ),
                 "socket": sock,
@@ -479,7 +600,8 @@ class LocalApiRoutes:
                         f"{list(API_READ_LIMIT_OPTIONS)}."
                     ),
                     "permissions": (
-                        'Optional. Subset of ["READ", "POST"], requested for every exposed '
+                        "Optional. Subset of "
+                        f"{json.dumps(list(PERMISSIONS))}, requested for every exposed "
                         "room (never more than each room allows); [] requests none."
                     ),
                     "prefixTemplateId": (
@@ -497,6 +619,13 @@ class LocalApiRoutes:
                 "permissions": {
                     PERMISSION_READ: "Read the room history.",
                     PERMISSION_POST: "Post messages in the room.",
+                    PERMISSION_EDIT: "Edit messages in the room (the prefix is re-applied).",
+                    PERMISSION_DELETE: "Delete messages in the room.",
+                    PERMISSION_CLEAN: (
+                        "Clean the room history. Every request needs the owner's "
+                        "confirmation in a popup, and it deletes the messages of ALL "
+                        "members in the range, not only this session's; it cannot be undone."
+                    ),
                 },
                 "roomIds": (
                     "roomId is an opaque id of this API, not the Rocket.Chat room id. A room "
@@ -536,6 +665,14 @@ class LocalApiRoutes:
                     "-H 'Authorization: Bearer <token>'",
                     f"{base}/v1/rooms/<roomId>/messages -H 'Authorization: Bearer <token>' "
                     "-H 'Content-Type: application/json' -d '{\"text\": \"Hello\"}'",
+                    f"{base}/v1/rooms/<roomId>/messages/<messageId> -X PATCH "
+                    "-H 'Authorization: Bearer <token>' "
+                    "-H 'Content-Type: application/json' -d '{\"text\": \"Fixed\"}'",
+                    f"{base}/v1/rooms/<roomId>/messages/<messageId> -X DELETE "
+                    "-H 'Authorization: Bearer <token>'",
+                    f"{base}/v1/rooms/<roomId>/messages:clean -X POST "
+                    "-H 'Authorization: Bearer <token>' "
+                    "-H 'Content-Type: application/json' -d '{\"excludePinned\": true}'",
                 ],
             },
         )
@@ -678,19 +815,99 @@ class LocalApiRoutes:
         text = _parse_object(request.body).get("text")
         if not isinstance(text, str) or not text.strip():
             raise _Problem(400, "text is required and must not be empty.")
-        retry_after = self._post_limiter.check(session.session_id)
-        if retry_after is not None:
-            raise _Problem(
-                429, "Too many posts; slow down.", headers={"retry-after": str(retry_after)}
-            )
+        self._check_action_rate(session)
         posted_text = render_prefix(session.options.prefix_template, session.client_name) + text
+        result = self._call_room(
+            lambda: self._rooms.post(exposure, posted_text), "Rocket.Chat rejected the message."
+        )
+        logger.info("Local API session %s posted to room %s", session.session_id, room_id)
+        return _json(201, {"id": result["id"], "ts": result["ts"], "text": posted_text})
+
+    def _call_room(self, call: Callable[[], object], rejection: str) -> object:
+        """Run a room-service call, mapping its failures to problems."""
         try:
-            result = self._rooms.post(exposure, posted_text)
+            return call()
         except RoomUnavailable as err:
             raise _Problem(503, "The room's server is not available.") from err
         except RestApiError as err:
             if err.status == SERVER_REJECTED_STATUS:
-                raise _Problem(422, "Rocket.Chat rejected the message.") from err
+                raise _Problem(422, rejection) from err
             raise _Problem(502, "Rocket.Chat returned an error.") from err
-        logger.info("Local API session %s posted to room %s", session.session_id, room_id)
-        return _json(201, {"id": result["id"], "ts": result["ts"], "text": posted_text})
+
+    def _check_action_rate(self, session: Session) -> None:
+        retry_after = self._post_limiter.check(session.session_id)
+        if retry_after is not None:
+            raise _Problem(
+                429, "Too many actions; slow down.", headers={"retry-after": str(retry_after)}
+            )
+
+    def _edit(self, request: ApiRequest, room_id: str, message_id: str) -> ApiResponse:
+        session = self._authenticate(request)
+        exposure = self._granted_room(session, room_id, PERMISSION_EDIT)
+        text = _parse_object(request.body).get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise _Problem(400, "text is required and must not be empty.")
+        self._check_action_rate(session)
+        edited_text = render_prefix(session.options.prefix_template, session.client_name) + text
+        result = self._call_room(
+            lambda: self._rooms.edit(exposure, message_id, edited_text),
+            "Rocket.Chat rejected the edit.",
+        )
+        logger.info("Local API session %s edited a message in room %s", session.session_id, room_id)
+        return _json(200, {"id": result["id"], "ts": result["ts"], "text": edited_text})
+
+    def _delete(self, request: ApiRequest, room_id: str, message_id: str) -> ApiResponse:
+        session = self._authenticate(request)
+        exposure = self._granted_room(session, room_id, PERMISSION_DELETE)
+        self._check_action_rate(session)
+        self._call_room(
+            lambda: self._rooms.delete(exposure, message_id), "Rocket.Chat rejected the deletion."
+        )
+        logger.info("Local API session %s deleted a message in room %s", session.session_id, room_id)
+        return _json(204, None)
+
+    def _clean(self, request: ApiRequest, room_id: str) -> ApiResponse:
+        session = self._authenticate(request)
+        exposure = self._granted_room(session, room_id, PERMISSION_CLEAN)
+        # Every field is optional, so an empty body means "defaults".
+        body = _parse_object(request.body) if request.body.strip() else {}
+        oldest, latest, exclude_pinned, whole_history = parse_clean_body(body, utc_now())
+        if not self._clean_pending.acquire(blocking=False):
+            raise _Problem(409, "Another clean is waiting for the owner's decision.")
+        try:
+            decision = self._confirm_clean(
+                CleanRequest(
+                    client_name=session.client_name,
+                    program=session.program,
+                    cwd=session.cwd,
+                    pid=session.pid,
+                    exposure=dict(exposure),
+                    oldest=oldest,
+                    latest=latest,
+                    exclude_pinned=exclude_pinned,
+                    whole_history=whole_history,
+                )
+            )
+            if decision in REFUSED_DECISIONS:
+                logger.info("Local API clean in room %s refused: %s", room_id, decision)
+                raise _Problem(403, "The owner did not confirm the clean.", code=decision)
+            if decision != CLEAN_CONFIRMED:
+                raise ValueError(f"unknown clean decision {decision!r}")
+            # The owner may have changed the room's flags while the popup was open.
+            exposure = self._granted_room(session, room_id, PERMISSION_CLEAN)
+            self._call_room(
+                lambda: self._rooms.clean(exposure, oldest, latest, exclude_pinned),
+                "Rocket.Chat rejected the clean.",
+            )
+        finally:
+            self._clean_pending.release()
+        logger.info("Local API session %s cleaned room %s", session.session_id, room_id)
+        return _json(
+            200,
+            {
+                "roomId": room_id,
+                "oldest": oldest,
+                "latest": latest,
+                "excludePinned": exclude_pinned,
+            },
+        )
