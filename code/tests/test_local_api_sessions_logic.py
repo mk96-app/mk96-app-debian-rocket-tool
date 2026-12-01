@@ -226,3 +226,13 @@ def test_revoked_or_expired_manual_session_drops_token():
     store.revoke_all()
     assert store.token_for(e.session_id) is None
     assert store.token_for(d.session_id) is None
+
+
+def test_token_for_never_hands_out_token_of_expired_session():
+    clock = FakeClock()
+    store = _store(clock)
+    session, _ = _create_kept(store, True, ttl_hours=1)
+    clock.advance(hours=2)
+    assert store.token_for(session.session_id) is None  # before any authenticate/prune
+    assert store.token_for(session.session_id) is None
+    assert session not in store.active()

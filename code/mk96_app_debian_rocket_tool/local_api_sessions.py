@@ -156,6 +156,13 @@ class SessionStore:
     def token_for(self, session_id: str) -> str | None:
         """Plain token of an active manual session; None for any other session."""
         with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                self._kept_tokens.pop(session_id, None)
+                return None
+            if session.expires_at <= self._clock():
+                self._drop(session_id)
+                return None
             return self._kept_tokens.get(session_id)
 
     def revoke(self, session_id: str) -> bool:
