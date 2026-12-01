@@ -112,7 +112,7 @@ class Env:
         if token is not None:
             headers["authorization"] = f"Bearer {token}"
         data = raw if raw is not None else (b"" if body is None else json.dumps(body).encode())
-        return self.routes.handle(ApiRequest(method, path, headers, data, ["curl", "bash"]))
+        return self.routes.handle(ApiRequest(method, path, headers, data, ["curl", "bash"], 1, None))
 
     def login(self, name="claude-code"):
         response = self.call("POST", "/v1/sessions", {"clientName": name})
@@ -271,7 +271,7 @@ def test_requests_without_or_with_bad_token_401(method, path, auth):
     env = Env()
     env.login()
     headers = {} if auth is None else {"authorization": auth}
-    response = env.routes.handle(ApiRequest(method, path, headers, b'{"text":"x"}', []))
+    response = env.routes.handle(ApiRequest(method, path, headers, b'{"text":"x"}', [], 1, None))
     _assert_problem(response, 401)
     assert response.headers["www-authenticate"] == "Bearer"
     assert env.rooms.posted == [] and env.rooms.history_calls == []

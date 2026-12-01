@@ -12,8 +12,10 @@ from mk96_app_debian_rocket_tool import local_api_server
 from mk96_app_debian_rocket_tool.local_api_routes import MAX_BODY_BYTES, ApiRequest, ApiResponse
 from mk96_app_debian_rocket_tool.local_api_server import (
     LocalApiServer,
+    describe_program,
     prepare_socket_path,
     process_chain,
+    read_cwd,
     read_proc,
     socket_path,
 )
@@ -159,6 +161,30 @@ def _fake_proc(tmp_path, pid, exe, comm, ppid=7):
         (proc_dir / "comm").write_text(comm + "\n", encoding="utf-8")
 
 
+def test_read_cwd_from_fake_proc(tmp_path):
+    _fake_proc(tmp_path, 5, "/usr/bin/curl", "curl")
+    (tmp_path / "5" / "cwd").symlink_to("/home/user/project")
+    assert read_cwd(5, str(tmp_path)) == "/home/user/project"
+
+
+def test_read_cwd_missing_process_is_none(tmp_path):
+    assert read_cwd(999999, str(tmp_path)) is None
+
+
+@pytest.mark.parametrize(
+    ("chain", "expected"),
+    [
+        (["curl", "bash", "2.1.332 (claude)", "bash"], "Claude Code"),
+        (["python3.10", "bash", "code"], "VS Code"),
+        (["bash", "mytool", "bash"], "mytool"),
+        (["bash"], "desconocido"),
+        ([], "desconocido"),
+    ],
+)
+def test_describe_program(chain, expected):
+    assert describe_program(chain) == expected
+
+
 def test_read_proc_reads_comm_from_proc_root(tmp_path):
     _fake_proc(tmp_path, 5, "/opt/claude/2.1.332", "claude")
 
@@ -220,6 +246,8 @@ def test_server_passes_request_fields(start_server, tmp_path):
         b'{"a": 1}',
     )
     assert received.headers["x-thing"] == "v"
+    assert received.peer_pid > 0
+    assert isinstance(received.process_cwd, str)
 
 
 def test_server_serializes_utf8_and_empty_body(start_server, tmp_path):

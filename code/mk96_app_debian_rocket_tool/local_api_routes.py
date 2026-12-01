@@ -85,6 +85,8 @@ class ApiRequest:
     headers: dict[str, str]  # lower-case keys
     body: bytes
     process_chain: list[str]
+    peer_pid: int
+    process_cwd: str | None
 
 
 @dataclass

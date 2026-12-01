@@ -107,7 +107,7 @@ def test_room_service_other_rest_errors_propagate():
 
 
 def _request(method, path):
-    return ApiRequest(method=method, path=path, headers={}, body=b"", process_chain=[])
+    return ApiRequest(method=method, path=path, headers={}, body=b"", process_chain=[], peer_pid=1, process_cwd=None)
 
 
 @pytest.mark.parametrize(
