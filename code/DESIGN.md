@@ -115,11 +115,16 @@ python3 -m pytest                        # corre los tests de lógica pura
   creación de tokens (`secrets.token_urlsafe(32)`, solo se guarda el SHA-256, comparado con
   `hmac.compare_digest`), caducidad, permisos intersectados con la config en cada petición,
   limitación de inicios de sesión (uno pendiente; 3 denegaciones/caducidades en 10 min
-  bloquean los inicios 10 min) y limitador de 120 publicaciones/min por sesión. Protegida con
+  bloquean los inicios 10 min) y limitador de 120 publicaciones/min por sesión. También define
+  `SessionOptions` (duración, límite de lectura y texto de la plantilla de prefijo, copiado al
+  aprobar la sesión), `render_prefix` (sustituye `{cliente}` con `str.replace`; otras llaves
+  quedan literales) y `describe_program` (nombre amigable del programa que llama, a partir de
+  la cadena de procesos). Protegida con
   un lock: la usan varios hilos de petición.
 - **`local_api_routes.py`** — convierte (método, ruta, cabeceras, cuerpo) en una respuesta,
   con los servicios inyectados (sesiones, copia de la config, acceso a Rocket.Chat, callback
-  de aprobación). Aquí viven la validación, la marca `🤖 [<clientName>] ` y los errores
+  de aprobación, que devuelve decisión, permisos y `SessionOptions`). Aquí viven la validación,
+  el prefijo de la sesión y los errores
   `application/problem+json`. La tabla `ROUTES` genera `GET /v1`, la referencia para los
   clientes; un test comprueba que todas las rutas aparecen.
 - **`local_api_server.py`** — capa fina de E/S: HTTP/1.1 sobre el socket Unix
@@ -129,17 +134,22 @@ python3 -m pytest                        # corre los tests de lógica pura
   petición nunca tocan GTK: `app.py` pasa al hilo principal (`GLib.idle_add`) para abrir el
   diálogo de aprobación.
 - **`api_approval_dialog.py`** — ventana que aparece cuando un programa local pide una
-  sesión: nombre del cliente, cadena de procesos y salas expuestas, con casillas de
-  leer/publicar para reducir los permisos; deniega sola a los 60 s. Se abre con
-  `GLib.idle_add` para que reciba el foco. Solo recoge la decisión; `app.py` crea la sesión.
+  sesión: nombre del cliente, Programa, Carpeta, Detalles (cadena de procesos y PID) y salas
+  expuestas, con casillas de leer/publicar para reducir los permisos, y selectores de
+  prefijo (plantilla o "Sin prefijo"), duración y lectura máxima de esa sesión; deniega sola a los 60 s. Se abre con
+  `GLib.idle_add` para que reciba el foco. Solo recoge la decisión y las opciones; `app.py` las devuelve a las rutas, que crean la sesión.
 - **`local_api_window.py`** — pestaña "API local" de la ventana de Configuración: interruptor,
-  duración de sesión, límite de lectura, salas expuestas con permisos de leer/publicar y
-  sesiones activas con revocación. Solo edita la config y avisa por callbacks; `app.py` es
+  duración y límite de lectura por defecto, plantillas de prefijo (lista global y plantilla por
+  defecto), salas expuestas con permisos de leer/publicar y
+  sesiones activas (dos líneas por sesión, `describe_session`) con revocación. Solo edita la config y avisa por callbacks; `app.py` es
   dueña del servidor y de las sesiones. El selector de salas (`gtk_helpers.open_room_picker`)
   se movió a `gtk_helpers.py` y lo comparte el panel Alertas.
 - **Conexión de la API local** — `app.py` arranca/para el servidor cuando cambia
   `api_local.activa` y entrega a los hilos de petición una copia de la sección `api_local`
-  (se sustituye bajo un lock); `tray.py` muestra un submenú "API local" (una entrada por
+  (se sustituye bajo un lock; los hilos de petición nunca leen la config viva ni tocan GTK);
+  `_request_approval` empaqueta la petición en un `PendingApproval` (petición, copia de ajustes,
+  generación) y devuelve `(decisión, permisos, opciones)`; tiempo agotado, abandono o API
+  parada dan `TIMEOUT`/`DENIED` sin opciones; `tray.py` muestra un submenú "API local" (una entrada por
   sesión para revocarla, más "Revocar todas") solo mientras la API está activa.
 
 ## Almacenamiento y persistencia
@@ -149,7 +159,9 @@ python3 -m pytest                        # corre los tests de lógica pura
 - **Reuniones**: `reuniones` en el mismo `config.yaml` -sin credenciales, así que no
   pasa por Secret Service.
 - **API local**: `api_local` en el mismo `config.yaml` (`activa`, `ttl_horas`,
-  `max_mensajes_lectura`, `salas` con `leer`/`publicar`); desactivada por defecto y sin salas
+  `max_mensajes_lectura`, `plantillas` (`id`, `nombre`, `texto`), `plantilla_defecto`,
+  `salas` con `leer`/`publicar`; sin `plantillas` se crean las dos de fábrica y una lista
+  vacía se respeta); desactivada por defecto y sin salas
   expuestas. Los tokens nunca se guardan: solo el SHA-256 de cada token de sesión vive en
   memoria y las sesiones se pierden al reiniciar.
 - **Sonidos de usuario**: `~/.local/share/mk96-app-debian-rocket-tool/sounds/user/` — el

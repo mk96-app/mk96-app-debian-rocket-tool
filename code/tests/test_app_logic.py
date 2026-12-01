@@ -6,9 +6,9 @@ from mk96_app_debian_rocket_tool.app import (
     ConnectionRoomService,
     PendingApproval,
     changes_sessions,
-    default_session_options,
 )
-from mk96_app_debian_rocket_tool.local_api_routes import ApiRequest, HistoryPage, RoomUnavailable
+from mk96_app_debian_rocket_tool.local_api_routes import ApiRequest, ApprovalRequest, HistoryPage, RoomUnavailable
+from mk96_app_debian_rocket_tool.local_api_sessions import SessionOptions
 from mk96_app_debian_rocket_tool.rest_client import AuthError, RestApiError
 
 EXPOSURE = {
@@ -130,6 +130,7 @@ def test_changes_sessions_only_for_session_writes(method, path, expected):
 # -- approval dialog opening (main-thread side, without GTK) ------------------------------
 
 GRANTS = {"exp-1": "grant"}
+OPTIONS = SessionOptions(ttl_hours=4, max_read=500, prefix_template="R ")
 
 
 class RecordingDialog:
@@ -139,7 +140,8 @@ class RecordingDialog:
 
 
 def _pending(generation=1):
-    return PendingApproval("cli", ["curl"], [EXPOSURE], generation)
+    request = ApprovalRequest("cli", ["curl"], "curl", "/home/u/p", 42, [EXPOSURE])
+    return PendingApproval(request, generation, {})
 
 
 def _app(generation=1):
@@ -163,8 +165,8 @@ def test_open_approval_dialog_current_generation_opens_and_resolves_with_decisio
     application._open_approval_dialog(pending)
     assert len(recording_dialog.created) == 1
     assert application._pending_approval is pending
-    recording_dialog.created[0].on_done("ALLOWED", GRANTS)
-    assert pending.decided.is_set() and pending.result == ("ALLOWED", GRANTS)
+    recording_dialog.created[0].on_done("ALLOWED", GRANTS, OPTIONS)
+    assert pending.decided.is_set() and pending.result == ("ALLOWED", GRANTS, OPTIONS)
     assert application._pending_approval is None
 
 
@@ -173,7 +175,7 @@ def test_open_approval_dialog_after_api_stopped_denies_without_opening(recording
     application._open_approval_dialog(pending)
     assert recording_dialog.created == []
     assert application._pending_approval is None
-    assert pending.decided.is_set() and pending.result == ("DENIED", {})
+    assert pending.decided.is_set() and pending.result == ("DENIED", {}, None)
 
 
 def test_open_approval_dialog_constructor_error_denies_immediately(monkeypatch, caplog):
@@ -183,7 +185,7 @@ def test_open_approval_dialog_constructor_error_denies_immediately(monkeypatch, 
     monkeypatch.setattr(app_module, "ApprovalDialog", broken_dialog)
     application, pending = _app(), _pending()
     application._open_approval_dialog(pending)
-    assert pending.decided.is_set() and pending.result == ("DENIED", {})
+    assert pending.decided.is_set() and pending.result == ("DENIED", {}, None)
     assert application._pending_approval is None
     assert "approval dialog could not be opened" in caplog.text
 
@@ -193,24 +195,20 @@ def test_pending_approval_decision_after_abandon_is_ignored():
     assert pending.abandon() is True
     pending.resolve("ALLOWED", GRANTS)
     assert not pending.decided.is_set()
-    assert pending.result == ("TIMEOUT", {})
+    assert pending.result == ("TIMEOUT", {}, None)
 
 
 def test_pending_approval_abandon_after_decision_keeps_the_decision():
     pending = _pending()
-    pending.resolve("ALLOWED", GRANTS)
+    pending.resolve("ALLOWED", GRANTS, OPTIONS)
     assert pending.abandon() is False
-    assert pending.result == ("ALLOWED", GRANTS)
+    assert pending.result == ("ALLOWED", GRANTS, OPTIONS)
 
 
-def test_default_session_options_snapshot_current_defaults():
-    api = {
-        "ttl_horas": 4,
-        "max_mensajes_lectura": 1000,
-        "plantillas": [{"id": "t1", "nombre": "Robot", "texto": "🤖 "}],
-        "plantilla_defecto": "t1",
-    }
-    options = default_session_options(api)
-    assert (options.ttl_hours, options.max_read, options.prefix_template) == (4, 1000, "🤖 ")
-    api["plantilla_defecto"] = "deleted-id"
-    assert default_session_options(api).prefix_template is None
+def test_pending_approval_timeout_returns_no_options(monkeypatch):
+    monkeypatch.setattr(app_module, "APPROVAL_WAIT_S", 0)
+    monkeypatch.setattr(app_module.GLib, "idle_add", lambda *_args: None)
+    application = _app()
+    application._api_settings = lambda: {}
+    request = _pending().request
+    assert application._request_approval(request, 1) == ("TIMEOUT", {}, None)

@@ -183,9 +183,11 @@ que la eliges.
 ### Activarla
 
 1. Abre **Configuración...** y ve a la pestaña **API local**.
-2. Activa la API, elige la duración de las sesiones (1, 4, 8 o 24 h; por defecto 8 h) y el
-   máximo de mensajes por lectura (100, 500 o 1000; por defecto 500).
-3. Añade las salas que quieres exponer (por servidor) y marca **Leer** y/o **Publicar** en
+2. Activa la API y elige los valores **por defecto** de la duración de las sesiones (1, 4, 8
+   o 24 h; por defecto 8 h) y del máximo de mensajes por lectura (100, 500 o 1000; por
+   defecto 500). Cada sesión puede cambiarlos en la ventana de aprobación.
+3. Define las **plantillas de prefijo** (ver más abajo) y cuál es la plantilla por defecto.
+4. Añade las salas que quieres exponer (por servidor) y marca **Leer** y/o **Publicar** en
    cada una. Una sala sin ningún permiso no se ofrece a nadie.
 
 La pestaña también lista las sesiones activas y permite revocarlas; el menú de la bandeja
@@ -206,7 +208,8 @@ curl --unix-socket "$S" http://local/v1
 # 2. Pedir una sesión: una ventana te pide permitir o denegar (espera hasta 60 s)
 curl --unix-socket "$S" http://local/v1/sessions \
   -H 'Content-Type: application/json' -d '{"clientName": "my-tool"}'
-# -> {"sessionId": ..., "token": "<token>", "expiresAt": ..., "rooms": [...]}
+# -> {"sessionId": ..., "token": "<token>", "expiresAt": ..., "ttlHours": ...,
+#     "pageSizeMax": ..., "prefix": ..., "rooms": [...]}
 
 TOKEN=<token de la respuesta anterior>
 
@@ -230,27 +233,48 @@ curl --unix-socket "$S" -X DELETE http://local/v1/sessions/current \
 `clientName` admite de 1 a 32 letras, dígitos, espacios, `.`, `-` o `_`. Los errores usan
 `application/problem+json`.
 
-### Permisos y marca
+### Permisos, opciones por sesión y prefijo
 
-- La ventana de aprobación muestra el nombre del cliente, la cadena de procesos que llama (nombre del ejecutable y, si
-  difiere, su nombre de proceso entre paréntesis, p. ej. `2.1.332 (claude)`) y
-  las salas expuestas; puedes reducir los permisos de lectura/publicación antes de permitir.
-  Una sesión nunca recibe más de lo que permiten los ajustes, y los cambios en los ajustes
-  se aplican a las sesiones abiertas.
+- La ventana de aprobación muestra el nombre del cliente, el **Programa** que llama (nombre
+  amigable, p. ej. "Claude Code" o "VS Code"; "desconocido" si no se reconoce), su
+  **Carpeta** de trabajo (abreviada con `~`; "desconocida" si no se puede leer) y, en
+  **Detalles** (desplegable), la cadena de procesos (nombre del ejecutable y, si difiere,
+  su nombre de proceso entre paréntesis, p. ej. `2.1.332 (claude)`) y el PID. Además
+  muestra las salas expuestas; puedes reducir los permisos de lectura/publicación antes de
+  permitir. Una sesión nunca recibe más de lo que permiten los ajustes, y los cambios en los
+  ajustes se aplican a las sesiones abiertas.
+- En la misma ventana eliges, **para esa sesión**, el prefijo, la duración (1 / 4 / 8 / 24 h)
+  y la lectura máxima (100 / 500 / 1000). Los valores de la pestaña son solo los que aparecen
+  preseleccionados.
+- **Plantillas de prefijo**: en la pestaña **API local** mantienes una lista global de
+  plantillas (nombre y texto) y marcas una por defecto. En el texto, `{cliente}` se sustituye
+  por el nombre del cliente; cualquier otra llave se publica tal cual. Por defecto existen
+  "Robot con cliente" (`🤖 [{cliente}] `, la plantilla por defecto) y "Robot" (`🤖 `). En la
+  ventana de aprobación eliges una plantilla o **Sin prefijo**; si no hay plantillas, los
+  mensajes salen sin prefijo.
+- El texto de la plantilla se copia a la sesión al aprobarla: editar o borrar la plantilla
+  después no cambia el prefijo de las sesiones ya abiertas.
 - Una sala no concedida a la sesión responde `404`.
-- Todo mensaje publicado empieza por `🤖 [<clientName>] `; no se puede desactivar, y los
-  mensajes que empiezan así se devuelven con `viaApi: true`.
+- Todo mensaje publicado empieza por el prefijo de la sesión (si lo hay); los mensajes que
+  devuelve la API no llevan ninguna marca especial.
 - Publicar puede marcar la sala como leída en Rocket.Chat para tu cuenta.
 
 ### Límites
 
 | Qué | Límite |
 |---|---|
-| Duración de la sesión | 1 / 4 / 8 / 24 h (por defecto 8 h); sin renovación, hay que volver a iniciar sesión |
-| Mensajes por lectura | `pageSize` por defecto 100, máximo 100 / 500 / 1000 (por defecto 500) |
+| Duración de la sesión | 1 / 4 / 8 / 24 h, elegida por sesión en la ventana de aprobación (por defecto la de la pestaña, 8 h); sin renovación, hay que volver a iniciar sesión |
+| Mensajes por lectura | `pageSize` por defecto 100; máximo de la sesión (`pageSizeMax`) 100 / 500 / 1000, elegido por sesión (por defecto el de la pestaña, 500) |
 | Publicaciones | 120 por minuto y sesión (`429`) |
 | Cuerpo de la petición | 1 MB |
 | Inicio de sesión | una petición pendiente; denegación automática a los 60 s; 3 denegaciones o caducidades en 10 min bloquean los inicios de sesión 10 min |
+
+### Campos de la sesión
+
+`POST /v1/sessions` y `GET /v1/sessions/current` devuelven, además de `sessionId`,
+`expiresAt` y `rooms`: `ttlHours` (duración elegida), `pageSizeMax` (máximo de `pageSize`
+de la sesión) y `prefix` (texto ya con el nombre del cliente, o `null` sin prefijo).
+`GET /v1` lista las opciones posibles en `ttlHoursOptions` y `pageSizeMaxOptions`.
 
 ### Notas de seguridad
 

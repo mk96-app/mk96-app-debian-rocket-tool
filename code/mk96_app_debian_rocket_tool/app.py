@@ -138,18 +138,6 @@ class ConnectionRoomService:
             raise RoomUnavailable("Rocket.Chat rejected the credentials") from err
 
 
-def default_session_options(api: dict) -> SessionOptions:
-    """Session options from the current `api_local` defaults (snapshot of the default
-    template's text; a dangling default id means no prefix)."""
-    default_id = api.get("plantilla_defecto")
-    template = next((t for t in api.get("plantillas", []) if t["id"] == default_id), None)
-    return SessionOptions(
-        ttl_hours=api["ttl_horas"],
-        max_read=api["max_mensajes_lectura"],
-        prefix_template=None if template is None else template["texto"],
-    )
-
-
 @dataclass
 class PendingApproval:
     """One login waiting for the owner, shared by the request thread that waits and the
@@ -159,25 +147,26 @@ class PendingApproval:
     `generation` is the API run the request belongs to: a dialog queued before the API
     was stopped must not open afterwards."""
 
-    client_name: str
-    process_chain: list[str]
-    exposures: list[dict]
+    request: ApprovalRequest
     generation: int
+    api_settings: dict  # `api_local` snapshot (deep copy) taken on the request thread
     lock: threading.Lock = field(default_factory=threading.Lock)
     decided: threading.Event = field(default_factory=threading.Event)
-    result: tuple[str, dict[str, Grant]] = (DECISION_TIMEOUT, {})
-    request: ApprovalRequest | None = None
-    api_settings: dict = field(default_factory=dict)  # `api_local` snapshot at request time
-    options: SessionOptions | None = None  # chosen in the dialog; set with the decision
+    result: tuple[str, dict[str, Grant], SessionOptions | None] = (DECISION_TIMEOUT, {}, None)
     abandoned: bool = False
     dialog: ApprovalDialog | None = None  # main thread only
     dialog_done: bool = False  # main thread only: the dialog already called on_done
 
-    def resolve(self, decision: str, grants: dict[str, Grant]) -> None:
+    def resolve(
+        self,
+        decision: str,
+        grants: dict[str, Grant],
+        options: SessionOptions | None = None,
+    ) -> None:
         with self.lock:
             if self.abandoned or self.decided.is_set():
                 return
-            self.result = (decision, grants)
+            self.result = (decision, grants, options)
             self.decided.set()
 
     def abandon(self) -> bool:
@@ -717,31 +706,13 @@ class Application:
         sessions = SessionStore()
         generation = self._api_generation
 
-        def request_approval(
-            request: ApprovalRequest,
-        ) -> tuple[str, dict[str, Grant], SessionOptions | None]:
-            # The popup returns the chosen options; the current defaults are the fallback.
-            settings = self._api_settings()
-            pending = PendingApproval(
-                request.client_name,
-                request.process_chain,
-                request.exposures,
-                generation,
-                request=request,
-                api_settings=settings,
-            )
-            decision, grants = self._request_approval(pending)
-            if decision != DECISION_ALLOWED:
-                return decision, grants, None
-            return decision, grants, pending.options or default_session_options(settings)
-
         routes = LocalApiRoutes(
             sessions,
             LoginGuard(),
             PostRateLimiter(),
             self._api_settings,
             ConnectionRoomService(self._connections.get),
-            request_approval,
+            lambda request: self._request_approval(request, generation),
             path,
         )
         server = LocalApiServer(path, lambda request: self._handle_api_request(routes, request))
@@ -822,15 +793,19 @@ class Application:
             log.info("Local API sessions revoked by the owner")
         self._refresh_api_sessions()
 
-    def _request_approval(self, pending: PendingApproval) -> tuple[str, dict[str, Grant]]:
+    def _request_approval(
+        self, request: ApprovalRequest, generation: int
+    ) -> tuple[str, dict[str, Grant], SessionOptions | None]:
         """`ApprovalFn` of the routes. Runs on a request thread: shows the dialog on the
-        main thread and waits for its decision, at most APPROVAL_WAIT_S."""
+        main thread and waits for its decision, at most APPROVAL_WAIT_S. Only a decision
+        taken in the dialog carries options; a timeout or abandon returns none."""
+        pending = PendingApproval(request, generation, self._api_settings())
         GLib.idle_add(self._open_approval_dialog, pending)
         if pending.decided.wait(APPROVAL_WAIT_S) or not pending.abandon():
             return pending.result
         log.warning("Local API approval got no answer in %d s; closing the dialog", APPROVAL_WAIT_S)
         GLib.idle_add(self._close_abandoned_approval, pending)
-        return DECISION_TIMEOUT, {}
+        return DECISION_TIMEOUT, {}, None
 
     def _open_approval_dialog(self, pending: PendingApproval) -> bool:
         """Main thread (idle callback)."""
@@ -838,17 +813,16 @@ class Application:
             return GLib.SOURCE_REMOVE
         if pending.generation != self._api_generation:
             log.info("Local API approval refused: the API was stopped before it was shown")
-            pending.resolve(DECISION_DENIED, {})
+            pending.resolve(DECISION_DENIED, {}, None)
             return GLib.SOURCE_REMOVE
 
         def on_done(
             decision: str, grants: dict[str, Grant], options: SessionOptions | None = None
         ) -> None:
             pending.dialog_done = True
-            pending.options = options
             if self._pending_approval is pending:
                 self._pending_approval = None
-            pending.resolve(decision, grants)
+            pending.resolve(decision, grants, options)
 
         try:
             api = pending.api_settings
@@ -862,7 +836,7 @@ class Application:
             )
         except Exception:  # noqa: BLE001 - idle callback: nobody else would see it
             log.exception("Local API approval dialog could not be opened; denying the login")
-            pending.resolve(DECISION_DENIED, {})
+            pending.resolve(DECISION_DENIED, {}, None)
             return GLib.SOURCE_REMOVE
         self._pending_approval = pending
         return GLib.SOURCE_REMOVE
