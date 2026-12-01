@@ -116,6 +116,115 @@ def options_from_selection(
     )
 
 
+def build_rooms_section(
+    box: Gtk.Box,
+    exposures: list[dict],
+    checks: dict[str, tuple[bool, bool]],
+    title_markup: str = "<b>Salas</b>",
+) -> dict[str, tuple[Gtk.CheckButton, Gtk.CheckButton]]:
+    """Pack the rooms table into `box`: a fixed header (outside the scrolled area so it
+    stays visible) and one row per exposure with Leer/Publicar checkboxes, starting at
+    `checks` ({exposure id: (read, post)}); permissions the config forbids are
+    insensitive. Returns {exposure id: (read check, post check)}."""
+    # Size groups keep the header's "Leer" / "Publicar" columns aligned with the
+    # checkboxes below.
+    read_column = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+    post_column = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+    header = Gtk.Grid(column_spacing=12)
+    header_name = _markup_label(title_markup)
+    header_name.set_hexpand(True)
+    header_read = _markup_label("<b>Leer</b>")
+    header_post = _markup_label("<b>Publicar</b>")
+    for column_title in (header_read, header_post):
+        column_title.set_xalign(0.5)
+    header.attach(header_name, 0, 0, 1, 1)
+    header.attach(header_read, 1, 0, 1, 1)
+    header.attach(header_post, 2, 0, 1, 1)
+    read_column.add_widget(header_read)
+    post_column.add_widget(header_post)
+    box.pack_start(header, False, False, 0)
+
+    result: dict[str, tuple[Gtk.CheckButton, Gtk.CheckButton]] = {}
+    grid = Gtk.Grid(column_spacing=12, row_spacing=4)
+    for row, exposure in enumerate(exposures):
+        name = Gtk.Label(label=exposure["nombre"], xalign=0)
+        name.set_hexpand(True)
+        read = Gtk.CheckButton()
+        post = Gtk.CheckButton()
+        allowed = (exposure["leer"], exposure["publicar"])
+        for check, on, ok in zip((read, post), checks[exposure["id"]], allowed):
+            check.set_halign(Gtk.Align.CENTER)
+            check.set_active(on)
+            check.set_sensitive(bool(ok))
+        grid.attach(name, 0, row, 1, 1)
+        grid.attach(read, 1, row, 1, 1)
+        grid.attach(post, 2, row, 1, 1)
+        read_column.add_widget(read)
+        post_column.add_widget(post)
+        result[exposure["id"]] = (read, post)
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    scroll.set_propagate_natural_height(True)
+    scroll.set_max_content_height(220)
+    scroll.add(grid)
+    box.pack_start(scroll, False, False, 0)
+    return result
+
+
+def build_prefix_combo(templates: list[dict], template_id: str | None) -> Gtk.ComboBoxText:
+    """Combo with one entry per template plus a last "Sin prefijo", set to `template_id`
+    (or "Sin prefijo" when unknown). Long texts are ellipsized and the full text goes
+    in the tooltip, so the dialog never widens."""
+    combo = Gtk.ComboBoxText()
+    for template in templates:
+        combo.append_text(f'{template["nombre"]} — {template["texto"]}')
+    combo.append_text(NO_PREFIX_LABEL)
+    for cell in combo.get_cells():
+        cell.set_property("ellipsize", Pango.EllipsizeMode.END)
+        cell.set_property("max-width-chars", TEMPLATE_MAX_CHARS)
+
+    def on_changed(widget: Gtk.ComboBoxText) -> None:
+        index = widget.get_active()
+        widget.set_tooltip_text(templates[index]["texto"] if 0 <= index < len(templates) else None)
+
+    combo.connect("changed", on_changed)
+    ids = [t["id"] for t in templates]
+    combo.set_active(ids.index(template_id) if template_id in ids else len(ids))
+    return combo
+
+
+def build_number_combo(values: tuple[int, ...], current: int, fmt) -> Gtk.ComboBoxText:
+    combo = Gtk.ComboBoxText()
+    for value in values:
+        combo.append_text(fmt(value))
+    combo.set_active(values.index(current) if current in values else 0)
+    return combo
+
+
+def selected_options(
+    templates: list[dict],
+    prefix_combo: Gtk.ComboBoxText,
+    ttl_combo: Gtk.ComboBoxText,
+    read_combo: Gtk.ComboBoxText,
+) -> SessionOptions:
+    """Session options for the three combos built by the functions above."""
+    index = prefix_combo.get_active()
+    template_id = templates[index]["id"] if 0 <= index < len(templates) else None
+    return options_from_selection(
+        template_id,
+        templates,
+        API_TTL_HOURS_OPTIONS[ttl_combo.get_active()],
+        API_READ_LIMIT_OPTIONS[read_combo.get_active()],
+    )
+
+
+def _markup_label(markup: str) -> Gtk.Label:
+    label = Gtk.Label(xalign=0)
+    label.set_markup(markup)
+    label.set_line_wrap(True)
+    return label
+
+
 class ApprovalDialog(Gtk.Dialog):
     def __init__(
         self,
@@ -138,7 +247,6 @@ class ApprovalDialog(Gtk.Dialog):
         self._finished = False
         self._remaining_s = APPROVAL_TIMEOUT_S
         self._timer_id: int | None = None
-        self._checks: dict[str, tuple[Gtk.CheckButton, Gtk.CheckButton]] = {}
 
         self.set_keep_above(True)
         # Height -1: natural height, so the room list shows several rows (with 1 it
@@ -174,70 +282,17 @@ class ApprovalDialog(Gtk.Dialog):
         )
         marked = initial["requested"]
 
-        # The header sits outside the scrolled area so it stays visible; size groups keep
-        # its "Leer" / "Publicar" columns aligned with the checkboxes below.
-        read_column = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
-        post_column = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
-        header = Gtk.Grid(column_spacing=12)
         rooms_title = "<b>Salas</b>"
         if marked["permissions"]:
             rooms_title += f" <small>{REQUESTED_MARK}</small>"
-        header_name = self._label(rooms_title)
-        header_name.set_hexpand(True)
-        header_read = self._label("<b>Leer</b>")
-        header_post = self._label("<b>Publicar</b>")
-        for column_title in (header_read, header_post):
-            column_title.set_xalign(0.5)
-        header.attach(header_name, 0, 0, 1, 1)
-        header.attach(header_read, 1, 0, 1, 1)
-        header.attach(header_post, 2, 0, 1, 1)
-        read_column.add_widget(header_read)
-        post_column.add_widget(header_post)
-        box.pack_start(header, False, False, 0)
-
-        grid = Gtk.Grid(column_spacing=12, row_spacing=4)
-        for row, exposure in enumerate(self._exposures):
-            name = Gtk.Label(label=exposure["nombre"], xalign=0)
-            name.set_hexpand(True)
-            read = Gtk.CheckButton()
-            post = Gtk.CheckButton()
-            ticked = initial["checks"][exposure["id"]]
-            allowed = (exposure["leer"], exposure["publicar"])
-            for check, on, ok in zip((read, post), ticked, allowed):
-                check.set_halign(Gtk.Align.CENTER)
-                check.set_active(on)
-                check.set_sensitive(bool(ok))
-            grid.attach(name, 0, row, 1, 1)
-            grid.attach(read, 1, row, 1, 1)
-            grid.attach(post, 2, row, 1, 1)
-            read_column.add_widget(read)
-            post_column.add_widget(post)
-            self._checks[exposure["id"]] = (read, post)
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scroll.set_propagate_natural_height(True)
-        scroll.set_max_content_height(220)
-        scroll.add(grid)
-        box.pack_start(scroll, False, False, 0)
+        self._checks = build_rooms_section(box, self._exposures, initial["checks"], rooms_title)
 
         options = Gtk.Grid(column_spacing=12, row_spacing=4)
-        self._prefix_combo = Gtk.ComboBoxText()
-        for template in self._templates:
-            self._prefix_combo.append_text(f'{template["nombre"]} — {template["texto"]}')
-        self._prefix_combo.append_text(NO_PREFIX_LABEL)
-        # Long template texts are ellipsized (full text in the tooltip) instead of
-        # widening the dialog.
-        for cell in self._prefix_combo.get_cells():
-            cell.set_property("ellipsize", Pango.EllipsizeMode.END)
-            cell.set_property("max-width-chars", TEMPLATE_MAX_CHARS)
-        self._prefix_combo.connect("changed", self._on_prefix_changed)
-        ids = [t["id"] for t in self._templates]
-        template_id = initial["template_id"]
-        self._prefix_combo.set_active(ids.index(template_id) if template_id in ids else len(ids))
-        self._ttl_combo = self._number_combo(
+        self._prefix_combo = build_prefix_combo(self._templates, initial["template_id"])
+        self._ttl_combo = build_number_combo(
             API_TTL_HOURS_OPTIONS, initial["ttl_hours"], lambda hours: f"{hours} h"
         )
-        self._read_combo = self._number_combo(
+        self._read_combo = build_number_combo(
             API_READ_LIMIT_OPTIONS, initial["max_read"], lambda n: f"{n} mensajes"
         )
         self._add_row(options, 0, "Prefijo:", self._prefix_combo, marked["template"])
@@ -272,27 +327,9 @@ class ApprovalDialog(Gtk.Dialog):
             mark.set_tooltip_text("Valor pedido por el cliente; puedes cambiarlo.")
             grid.attach(mark, 2, row, 1, 1)
 
-    def _on_prefix_changed(self, combo: Gtk.ComboBoxText) -> None:
-        index = combo.get_active()
-        text = self._templates[index]["texto"] if 0 <= index < len(self._templates) else None
-        combo.set_tooltip_text(text)
-
-    @staticmethod
-    def _number_combo(values: tuple[int, ...], current: int, fmt) -> Gtk.ComboBoxText:
-        combo = Gtk.ComboBoxText()
-        for value in values:
-            combo.append_text(fmt(value))
-        combo.set_active(values.index(current) if current in values else 0)
-        return combo
-
     def _selected_options(self) -> SessionOptions:
-        index = self._prefix_combo.get_active()
-        template_id = self._templates[index]["id"] if 0 <= index < len(self._templates) else None
-        return options_from_selection(
-            template_id,
-            self._templates,
-            API_TTL_HOURS_OPTIONS[self._ttl_combo.get_active()],
-            API_READ_LIMIT_OPTIONS[self._read_combo.get_active()],
+        return selected_options(
+            self._templates, self._prefix_combo, self._ttl_combo, self._read_combo
         )
 
     @staticmethod
