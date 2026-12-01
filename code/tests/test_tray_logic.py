@@ -140,25 +140,44 @@ def test_status_lines_error_without_message_has_fallback():
     assert build_status_lines([_conn(connected=False)]) == ["Trabajo: sin conexión"]
 
 
-# -- submenú "API local" ----------------------------------------------------------------
+# -- submenú Herramientas > "Sesiones API" ----------------------------------------------
 
-from mk96_app_debian_rocket_tool.tray import REVOKE_ALL_LABEL, build_api_menu_rows
+from mk96_app_debian_rocket_tool.tray import (
+    COPY_TOKEN_LABEL,
+    NEW_SESSION_LABEL,
+    REVOKE_ALL_LABEL,
+    REVOKE_LABEL,
+    build_api_menu_rows,
+)
 
 
 def test_tray_api_submenu_hidden_when_api_off():
-    assert build_api_menu_rows([("s1", "cli · curl · caduca 18:40")], visible=False) == []
+    assert build_api_menu_rows([("s1", "cli · caduca 18:40", True)], visible=False) == []
 
 
 @pytest.mark.parametrize(
     ("rows", "expected"),
     [
         (
-            [("s1", "uno · curl · caduca 18:40"), ("s2", "dos · python3 · caduca 19:00")],
-            ["uno · curl · caduca 18:40", "dos · python3 · caduca 19:00", REVOKE_ALL_LABEL],
+            [("s1", "uno · caduca 18:40", True)],
+            ["uno · caduca 18:40", COPY_TOKEN_LABEL, REVOKE_LABEL, NEW_SESSION_LABEL, REVOKE_ALL_LABEL],
         ),
-        ([], [REVOKE_ALL_LABEL]),
+        (
+            [("s2", "dos · caduca 19:00", False)],
+            ["dos · caduca 19:00", REVOKE_LABEL, NEW_SESSION_LABEL, REVOKE_ALL_LABEL],
+        ),
+        (
+            [("s1", "uno", True), ("s2", "dos", False)],
+            ["uno", COPY_TOKEN_LABEL, REVOKE_LABEL, "dos", REVOKE_LABEL, NEW_SESSION_LABEL, REVOKE_ALL_LABEL],
+        ),
+        ([], [NEW_SESSION_LABEL, REVOKE_ALL_LABEL]),
     ],
-    ids=["with_sessions_lists_then_revoke_all", "without_sessions_keeps_revoke_all"],
+    ids=["manual_has_copy", "requested_has_no_copy", "mixed", "no_sessions"],
 )
 def test_build_api_menu_rows_visible(rows, expected):
     assert build_api_menu_rows(rows, visible=True) == expected
+
+
+def test_labels_are_spanish_ui_strings():
+    assert (COPY_TOKEN_LABEL, REVOKE_LABEL, NEW_SESSION_LABEL, REVOKE_ALL_LABEL) == (
+        "Copiar token", "Revocar", "Nueva sesión...", "Revocar todas")

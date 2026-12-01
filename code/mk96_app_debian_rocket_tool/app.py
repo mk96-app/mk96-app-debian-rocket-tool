@@ -770,6 +770,7 @@ class Application:
             (
                 session.session_id,
                 describe_session_short(session.client_name, session.expires_at, now),
+                session.is_manual,
             )
             for session in sessions
         ]
@@ -777,6 +778,8 @@ class Application:
             tray_rows,
             self._revoke_api_session,
             self._revoke_all_api_sessions,
+            self._copy_api_token,
+            self._new_api_session,
             visible=self._api_server is not None,
         )
         if rows == self._api_rows:
@@ -784,6 +787,14 @@ class Application:
         self._api_rows = rows
         if self._settings_window is not None:
             self._settings_window.set_api_sessions(rows)
+
+    def _copy_api_token(self, session_id: str) -> None:
+        # Placeholder until Task 6 wires the real handler (copy a manual session's token).
+        log.debug("Copy token requested for API session %s (not wired yet)", session_id)
+
+    def _new_api_session(self) -> None:
+        # Placeholder until Task 6 wires the real handler (manual-session dialog).
+        log.debug("New API session requested (not wired yet)")
 
     def _revoke_api_session(self, session_id: str) -> None:
         if self._api_sessions is not None and self._api_sessions.revoke(session_id):
