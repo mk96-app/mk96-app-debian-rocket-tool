@@ -420,13 +420,10 @@ def test_delete_message_posts_chat_delete(monkeypatch):
     assert calls == [("POST", "chat.delete", None, {"roomId": "room1", "msgId": "m1"})]
 
 
-@pytest.mark.parametrize(
-    "response,expected", [({"count": 7}, 7), ({}, 0), ({"count": None}, 0)]
-)
-def test_clean_history_posts_and_returns_count(monkeypatch, response, expected):
-    client, calls = _capturing_client(monkeypatch, response)
+def test_clean_history_posts_rooms_clean_history(monkeypatch):
+    client, calls = _capturing_client(monkeypatch, {"success": True})
     result = client.clean_history("room1", "2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z", True)
-    assert result == expected
+    assert result is None
     assert calls == [("POST", "rooms.cleanHistory", None, {
         "roomId": "room1",
         "oldest": "2026-01-01T00:00:00Z",

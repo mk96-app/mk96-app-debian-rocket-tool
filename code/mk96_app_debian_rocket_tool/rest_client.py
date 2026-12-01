@@ -285,11 +285,10 @@ class RestClient:
 
     def clean_history(
         self, room_id: str, oldest: str, latest: str, exclude_pinned: bool
-    ) -> int:
+    ) -> None:
         """Delete a room's messages between `oldest` and `latest` (inclusive) with
-        rooms.cleanHistory. Returns the number of deleted messages (0 if the server
-        does not report it)."""
-        response = self._request(
+        rooms.cleanHistory. The server reports no count, only success."""
+        self._request(
             "POST", "rooms.cleanHistory",
             body={
                 "roomId": room_id,
@@ -299,4 +298,3 @@ class RestClient:
                 "excludePinned": exclude_pinned,
             },
         )
-        return response.get("count") or 0
