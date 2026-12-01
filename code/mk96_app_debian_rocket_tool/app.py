@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 import gi
 
 gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
 from mk96_app_debian_rocket_tool import config as config_module
