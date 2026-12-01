@@ -273,7 +273,7 @@ def test_serialize_and_parse_roundtrip_includes_meetings():
 
 def test_default_config_has_api_local_off_and_empty():
     api = default_config()["api_local"]
-    assert default_config()["api_local"] == {
+    assert api == {
         "activa": False,
         "ttl_horas": 8,
         "max_mensajes_lectura": 500,
