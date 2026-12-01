@@ -12,6 +12,7 @@ from mk96_app_debian_rocket_tool import local_api_server
 from mk96_app_debian_rocket_tool.local_api_routes import MAX_BODY_BYTES, ApiRequest, ApiResponse
 from mk96_app_debian_rocket_tool.local_api_server import (
     LocalApiServer,
+    describe_process,
     describe_program,
     prepare_socket_path,
     process_chain,
@@ -185,6 +186,26 @@ def test_describe_program(chain, expected):
     assert describe_program(chain) == expected
 
 
+def test_deleted_exe_suffix_is_dropped_and_comm_still_matches(tmp_path):
+    _fake_proc(tmp_path, 5, "/opt/claude/2.1.332 (deleted)", "claude")
+    exe, _, comm = read_proc(5, str(tmp_path))
+    chain = [describe_process(exe, comm)]
+    assert chain == ["2.1.332 (claude)"]
+    assert describe_program(chain) == "Claude Code"
+    assert describe_program(["2.1.332 (deleted) (claude)"]) == "Claude Code"
+
+
+@pytest.mark.parametrize(
+    ("chain", "expected"),
+    [
+        (["x (code)"], "VS Code"),
+        (["mytool", "bash", "claude"], "Claude Code"),
+    ],
+)
+def test_describe_program_comm_only_and_not_first(chain, expected):
+    assert describe_program(chain) == expected
+
+
 def test_read_proc_reads_comm_from_proc_root(tmp_path):
     _fake_proc(tmp_path, 5, "/opt/claude/2.1.332", "claude")
 
@@ -246,8 +267,8 @@ def test_server_passes_request_fields(start_server, tmp_path):
         b'{"a": 1}',
     )
     assert received.headers["x-thing"] == "v"
-    assert received.peer_pid > 0
-    assert isinstance(received.process_cwd, str)
+    assert received.peer_pid == os.getpid()  # the client runs in this process
+    assert received.process_cwd == os.getcwd()
 
 
 def test_server_serializes_utf8_and_empty_body(start_server, tmp_path):

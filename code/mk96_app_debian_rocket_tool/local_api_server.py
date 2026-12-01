@@ -76,6 +76,7 @@ def prepare_socket_path(path: str) -> str:
     return PREPARE_IN_USE
 
 
+DELETED_SUFFIX = " (deleted)"  # readlink on /proc/<pid>/exe after the binary was replaced
 COMM_MAX_LEN = 15  # the kernel truncates /proc/<pid>/comm to 15 characters
 
 
@@ -105,7 +106,7 @@ def describe_process(executable: str, comm: str | None) -> str:
 
     Some programs (Claude Code) have a binary named after their version, so the
     basename alone would read like `2.1.332`."""
-    name = os.path.basename(executable)
+    name = os.path.basename(executable).removesuffix(DELETED_SUFFIX)
     if comm and comm not in (name, name[:COMM_MAX_LEN]):
         return f"{name} ({comm})"
     return name
@@ -145,7 +146,7 @@ def read_cwd(pid: int, proc_root: str = "/proc") -> str | None:
 
 def _chain_item_names(item: str) -> list[str]:
     """Names in a chain item (`exe` or `exe (comm)`): the exe and, if present, the comm."""
-    name, sep, rest = item.partition(" (")
+    name, sep, rest = item.rpartition(" (")
     if sep and rest.endswith(")"):
         return [name, rest[:-1]]
     return [item]
