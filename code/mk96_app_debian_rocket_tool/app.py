@@ -121,8 +121,10 @@ class ConnectionRoomService:
             raw = client.history_before(exposure["room_id"], exposure["room_type"], count, latest)
         except AuthError as err:
             raise RoomUnavailable("Rocket.Chat rejected the credentials") from err
-        # The cursor comes from the raw page, before system messages are dropped.
-        next_latest = raw[-1]["ts"] if len(raw) == count else None
+        # The cursor comes from the raw page, before system messages are dropped. Rocket.Chat
+        # caps `count` (Max Record Amount), so a short page does not mean the end: only an
+        # empty page does.
+        next_latest = raw[-1]["ts"] if raw else None
         return HistoryPage(items=parse_api_messages(raw), next_latest=next_latest)
 
     def post(self, exposure: dict, text: str) -> dict:

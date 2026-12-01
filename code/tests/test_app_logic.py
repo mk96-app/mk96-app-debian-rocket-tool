@@ -62,8 +62,14 @@ def test_room_service_history_full_page_returns_oldest_raw_ts_as_cursor():
     assert page.next_latest == "t1"
 
 
-def test_room_service_history_short_page_has_no_cursor():
+def test_room_service_history_short_page_still_has_cursor():
+    # Rocket.Chat caps `count`, so fewer items than asked does not mean the end.
     page = _service(FakeClient(raw=[_raw("a", "t3")])).history(EXPOSURE, 5, None)
+    assert page.next_latest == "t3"
+
+
+def test_room_service_history_empty_page_has_no_cursor():
+    page = _service(FakeClient(raw=[])).history(EXPOSURE, 5, None)
     assert page.next_latest is None
 
 

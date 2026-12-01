@@ -25,8 +25,8 @@ PAGES = ("servidores", "alertas", "reuniones", "api_local")
 
 class SettingsWindow(Gtk.Window):
     def __init__(self, config: dict, server_callbacks, alert_callbacks, on_meetings_changed, api_callbacks):
-        """alert_callbacks y api_callbacks no incluyen on_open_servers: lo aporta esta
-        ventana (cambia de pestaña)."""
+        """alert_callbacks no incluye on_open_servers: lo aporta esta ventana (cambia de
+        pestaña)."""
         super().__init__(title="Configuración - mk96-app-debian-rocket-tool")
         self._sizes = (SERVERS_SIZE, ALERTS_SIZE, MeetingsWindow.default_size(), LOCAL_API_SIZE)
         self.set_default_size(*self._sizes[0])
@@ -36,9 +36,7 @@ class SettingsWindow(Gtk.Window):
             config, {**alert_callbacks, "on_open_servers": lambda: self._notebook.set_current_page(0)}
         )
         self.meetings = MeetingsWindow(config, on_meetings_changed)
-        self.local_api = LocalApiWindow(
-            config, {**api_callbacks, "on_open_servers": lambda: self._notebook.set_current_page(0)}
-        )
+        self.local_api = LocalApiWindow(config, api_callbacks)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.add(root)

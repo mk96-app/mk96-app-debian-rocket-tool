@@ -102,9 +102,10 @@ class RoomUnavailable(Exception):
 class HistoryPage:
     """Parsed messages (newest first) and the raw cursor for the next page.
 
-    `next_latest` is the `ts` of the oldest RAW message when the raw Rocket.Chat page was
-    full, else None. It is computed before system messages are dropped, so a page shortened
-    by them still continues.
+    `next_latest` is the `ts` of the oldest RAW message of a non-empty Rocket.Chat page,
+    None for an empty one (end of history). It is computed before system messages are
+    dropped, and a page shorter than requested still continues because Rocket.Chat caps
+    `count` server-side.
     """
 
     items: list[dict]

@@ -87,7 +87,7 @@ def normalize_api_local(raw: dict | None) -> dict:
     ttl = raw.get("ttl_horas")
     limit = raw.get("max_mensajes_lectura")
     return {
-        "activa": raw.get("activa", False),
+        "activa": raw.get("activa") is True,
         "ttl_horas": ttl if ttl in API_TTL_HOURS_OPTIONS else API_DEFAULT_TTL_HOURS,
         "max_mensajes_lectura": (
             limit if limit in API_READ_LIMIT_OPTIONS else API_DEFAULT_READ_LIMIT
@@ -189,6 +189,13 @@ def add_exposure(config: dict, servidor_id: str, room: dict) -> dict:
 def remove_exposure(config: dict, exposure_id: str) -> None:
     config["api_local"]["salas"] = [
         e for e in config["api_local"]["salas"] if e["id"] != exposure_id
+    ]
+
+
+def remove_server_exposures(config: dict, servidor_id: str) -> None:
+    """Drop every exposed room that belongs to the given server."""
+    config["api_local"]["salas"] = [
+        e for e in config["api_local"]["salas"] if e["servidor_id"] != servidor_id
     ]
 
 

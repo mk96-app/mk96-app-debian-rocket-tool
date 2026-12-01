@@ -11,6 +11,7 @@ from mk96_app_debian_rocket_tool.config import (
     normalize_server,
     parse_config,
     remove_exposure,
+    remove_server_exposures,
     rules_for_server,
     serialize_config,
     set_exposure_permissions,
@@ -334,3 +335,17 @@ def test_normalize_exposure_non_boolean_permissions_are_denied(value):
     )
     assert exposure["leer"] is False
     assert exposure["publicar"] is False
+
+
+def test_remove_server_exposures_only_drops_that_server():
+    config = default_config()
+    room = {"room_id": "r1", "nombre": "general", "tipo": "c", "descripcion": ""}
+    add_exposure(config, "s1", room)
+    keep = add_exposure(config, "s2", room)
+    remove_server_exposures(config, "s1")
+    assert config["api_local"]["salas"] == [keep]
+
+
+@pytest.mark.parametrize("value", ["false", "true", "no", 1, None])
+def test_normalize_api_local_activa_must_be_boolean_true(value):
+    assert normalize_api_local({"activa": value})["activa"] is False

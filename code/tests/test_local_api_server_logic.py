@@ -136,7 +136,11 @@ def test_prepare_detects_live_server(tmp_path):
 
 
 def test_process_chain_walks_parents():
-    table = {300: ("/usr/bin/curl", 200), 200: ("/usr/bin/bash", 100), 100: ("/usr/bin/claude", 1)}
+    table = {
+        300: ("/usr/bin/curl", 200, "curl"),
+        200: ("/usr/bin/bash", 100, "bash"),
+        100: ("/usr/bin/claude", 1, "claude"),
+    }
 
     assert process_chain(300, table.get) == ["curl", "bash", "claude"]
 
@@ -144,9 +148,9 @@ def test_process_chain_walks_parents():
 @pytest.mark.parametrize(
     ("table", "max_depth", "expected"),
     [
-        ({300: ("/usr/bin/curl", 200)}, 5, ["curl"]),  # parent unreadable
+        ({300: ("/usr/bin/curl", 200, "curl")}, 5, ["curl"]),  # parent unreadable
         ({}, 5, []),
-        ({3: ("/a", 2), 2: ("/b", 4), 4: ("/c", 5), 5: ("/d", 6)}, 2, ["a", "b"]),
+        ({3: ("/a", 2, "a"), 2: ("/b", 4, "b"), 4: ("/c", 5, "c"), 5: ("/d", 6, "d")}, 2, ["a", "b"]),
     ],
 )
 def test_process_chain_stops_at_unreadable_or_depth(table, max_depth, expected):
@@ -156,11 +160,48 @@ def test_process_chain_stops_at_unreadable_or_depth(table, max_depth, expected):
 
 
 def test_process_chain_ignores_pid_1():
-    assert process_chain(1, {1: ("/sbin/init", 0)}.get) == []
+    assert process_chain(1, {1: ("/sbin/init", 0, "init")}.get) == []
 
 
 def test_read_proc_current_process():
-    assert read_proc(os.getpid()) == (os.path.realpath(sys.executable), os.getppid())
+    executable, parent_pid, comm = read_proc(os.getpid())
+    assert (executable, parent_pid) == (os.path.realpath(sys.executable), os.getppid())
+    assert comm
+
+
+def _fake_proc(tmp_path, pid, exe, comm, ppid=7):
+    proc_dir = tmp_path / str(pid)
+    proc_dir.mkdir()
+    (proc_dir / "exe").symlink_to(exe)
+    (proc_dir / "stat").write_text(f"{pid} (a b) S {ppid} 0\n", encoding="utf-8")
+    if comm is not None:
+        (proc_dir / "comm").write_text(comm + "\n", encoding="utf-8")
+
+
+def test_read_proc_reads_comm_from_proc_root(tmp_path):
+    _fake_proc(tmp_path, 5, "/opt/claude/2.1.332", "claude")
+
+    assert read_proc(5, proc_root=str(tmp_path)) == ("/opt/claude/2.1.332", 7, "claude")
+
+
+def test_read_proc_missing_comm_is_none(tmp_path):
+    _fake_proc(tmp_path, 5, "/usr/bin/curl", None)
+
+    assert read_proc(5, proc_root=str(tmp_path)) == ("/usr/bin/curl", 7, None)
+
+
+def test_process_chain_shows_comm_when_it_differs_from_executable_name():
+    table = {
+        300: ("/opt/claude/2.1.332", 200, "claude"),
+        200: ("/usr/bin/bash", 100, "bash"),
+        100: ("/usr/bin/a-very-long-binary-name", 1, "a-very-long-bin"),  # comm cut at 15
+    }
+
+    assert process_chain(300, table.get) == ["2.1.332 (claude)", "bash", "a-very-long-binary-name"]
+
+
+def test_process_chain_tolerates_missing_comm():
+    assert process_chain(3, {3: ("/opt/x/1.0", 1, None)}.get) == ["1.0"]
 
 
 def test_read_proc_missing_pid_none():
@@ -177,7 +218,9 @@ def test_server_round_trip_and_permissions(start_server, tmp_path):
     assert status == 200
     assert headers["Content-Length"] == str(len(body))
     assert headers["Connection"] == "close"
-    assert json.loads(body)["chain"][0] == os.path.basename(os.path.realpath(sys.executable))
+    assert json.loads(body)["chain"][0].startswith(
+        os.path.basename(os.path.realpath(sys.executable))
+    )
     server.stop()
     assert not os.path.lexists(path)
 

@@ -213,7 +213,7 @@ TOKEN=<token de la respuesta anterior>
 # 3. Listar las salas concedidas a la sesión (usa el roomId de cada una abajo)
 curl --unix-socket "$S" http://local/v1/rooms -H "Authorization: Bearer $TOKEN"
 
-# 4. Leer el historial, del más nuevo al más antiguo (pageSize, pageToken de nextPageToken)
+# 4. Leer el historial, del más nuevo al más antiguo (pageSize, pageToken de nextPageToken; Rocket.Chat limita el tamaño real de página, así que sigue pidiendo páginas hasta que `nextPageToken` sea null)
 curl --unix-socket "$S" "http://local/v1/rooms/<roomId>/messages?pageSize=50" \
   -H "Authorization: Bearer $TOKEN"
 
@@ -232,7 +232,8 @@ curl --unix-socket "$S" -X DELETE http://local/v1/sessions/current \
 
 ### Permisos y marca
 
-- La ventana de aprobación muestra el nombre del cliente, la cadena de procesos que llama y
+- La ventana de aprobación muestra el nombre del cliente, la cadena de procesos que llama (nombre del ejecutable y, si
+  difiere, su nombre de proceso entre paréntesis, p. ej. `2.1.332 (claude)`) y
   las salas expuestas; puedes reducir los permisos de lectura/publicación antes de permitir.
   Una sesión nunca recibe más de lo que permiten los ajustes, y los cambios en los ajustes
   se aplican a las sesiones abiertas.

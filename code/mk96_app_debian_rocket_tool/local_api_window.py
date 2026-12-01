@@ -65,7 +65,7 @@ def describe_exposure_room(exposure: dict) -> str:
 
 class LocalApiWindow(Gtk.Box):
     def __init__(self, config: dict, callbacks: dict):
-        """callbacks: on_config_changed(config), on_revoke(session_id), on_open_servers()."""
+        """callbacks: on_config_changed(config), on_revoke(session_id)."""
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self._config = config
         self._callbacks = callbacks

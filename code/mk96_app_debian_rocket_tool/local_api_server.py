@@ -34,7 +34,6 @@ SOCKET_DIR_NAME = "mk96-rocket-tool"
 SOCKET_FILE_NAME = "api.sock"
 SOCKET_DIR_MODE = 0o700
 SOCKET_FILE_MODE = 0o600
-BIND_UMASK = 0o177  # socket file created as 0600 from the start
 PREPARE_OK = "OK"
 PREPARE_IN_USE = "IN_USE"
 LIVE_CHECK_TIMEOUT_S = 1.0
@@ -45,7 +44,7 @@ INIT_PID = 1
 PEERCRED_FORMAT = "3i"  # struct ucred: pid, uid, gid
 SERVER_THREAD_NAME = "local-api-server"
 
-ReadProcFn = Callable[[int], tuple[str, int] | None]
+ReadProcFn = Callable[[int], tuple[str, int, str | None] | None]
 HandlerFn = Callable[[ApiRequest], ApiResponse]
 
 
@@ -77,31 +76,52 @@ def prepare_socket_path(path: str) -> str:
     return PREPARE_IN_USE
 
 
-def read_proc(pid: int) -> tuple[str, int] | None:
-    """(executable path, parent pid) of `pid` from /proc; None if it cannot be read."""
+COMM_MAX_LEN = 15  # the kernel truncates /proc/<pid>/comm to 15 characters
+
+
+def read_proc(pid: int, proc_root: str = "/proc") -> tuple[str, int, str | None] | None:
+    """(executable path, parent pid, comm) of `pid` from /proc; None if it cannot be read.
+
+    `comm` is the process name the kernel reports (None when unreadable)."""
     try:
-        executable = os.readlink(f"/proc/{pid}/exe")
-        with open(f"/proc/{pid}/stat", encoding="utf-8") as stat_file:
+        executable = os.readlink(f"{proc_root}/{pid}/exe")
+        with open(f"{proc_root}/{pid}/stat", encoding="utf-8") as stat_file:
             stat_line = stat_file.read()
     except OSError:
         return None
+    try:
+        with open(f"{proc_root}/{pid}/comm", encoding="utf-8") as comm_file:
+            comm = comm_file.read().strip() or None
+    except OSError:
+        comm = None
     # The command name (field 2) is in parentheses and may contain spaces or ')'.
     fields_after_name = stat_line.rpartition(")")[2].split()
     parent_pid = int(fields_after_name[1])
-    return executable, parent_pid
+    return executable, parent_pid, comm
+
+
+def describe_process(executable: str, comm: str | None) -> str:
+    """Executable basename, followed by ` (comm)` when comm names it differently.
+
+    Some programs (Claude Code) have a binary named after their version, so the
+    basename alone would read like `2.1.332`."""
+    name = os.path.basename(executable)
+    if comm and comm not in (name, name[:COMM_MAX_LEN]):
+        return f"{name} ({comm})"
+    return name
 
 
 def process_chain(
     pid: int, read_proc: ReadProcFn, max_depth: int = PROCESS_CHAIN_MAX_DEPTH
 ) -> list[str]:
-    """Executable basenames from `pid` up its parents, stopping at pid 1 or an unreadable one."""
+    """Process descriptions from `pid` up its parents, stopping at pid 1 or an unreadable one."""
     chain: list[str] = []
     while pid > INIT_PID and len(chain) < max_depth:
         entry = read_proc(pid)
         if entry is None:
             break
-        executable, pid = entry
-        chain.append(os.path.basename(executable))
+        executable, pid, comm = entry
+        chain.append(describe_process(executable, comm))
     return chain
 
 
@@ -276,14 +296,12 @@ class LocalApiServer:
         self._socket_id: tuple[int, int] | None = None  # (st_dev, st_ino) of our socket file
 
     def start(self) -> None:
-        """Bind the socket (mode 0600) and serve. Call `prepare_socket_path` first."""
+        """Bind the socket (chmod 0600 right after) and serve. Call `prepare_socket_path` first."""
         if self._server is not None:
             raise RuntimeError("Local API server already started")
-        previous_umask = os.umask(BIND_UMASK)
-        try:
-            server = _ThreadingUnixHttpServer(self._path, self._handle)
-        finally:
-            os.umask(previous_umask)
+        # No umask change (it is process-wide): the 0700 directory protects the socket
+        # until the chmod below.
+        server = _ThreadingUnixHttpServer(self._path, self._handle)
         try:
             os.chmod(self._path, SOCKET_FILE_MODE)
             file_stat = os.lstat(self._path)
