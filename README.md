@@ -176,9 +176,9 @@ Para sacar una versión nueva:
 ## API local
 
 Una API HTTP local genérica (no ligada a ninguna herramienta de IA) permite que programas de
-tu equipo listen las salas de Rocket.Chat que elijas, lean su historial y publiquen en ellas,
-siempre con tu aprobación. Viene **desactivada por defecto** y no se expone ninguna sala hasta
-que la eliges.
+tu equipo listen las salas de Rocket.Chat que elijas, lean su historial, publiquen en ellas y,
+si lo permites, editen, borren o vacíen mensajes, siempre con tu aprobación. Viene
+**desactivada por defecto** y no se expone ninguna sala hasta que la eliges.
 
 ### Activarla
 
@@ -188,8 +188,11 @@ que la eliges.
    defecto 500). Cada sesión puede cambiarlos en la ventana de aprobación.
 3. Define las **plantillas de prefijo** (tabla con un botón de opción para la plantilla por
    defecto; ver más abajo).
-4. Añade las salas que quieres exponer (por servidor) y marca **Leer** y/o **Publicar** en
-   cada una. Una sala sin ningún permiso no se ofrece a nadie.
+4. Añade las salas que quieres exponer (por servidor) y marca sus permisos en cada una:
+   **Leer**, **Publicar**, **Editar**, **Borrar** y **Limpiar** (ver
+   [Editar, borrar y limpiar](#editar-borrar-y-limpiar)). Editar, Borrar y Limpiar vienen
+   desmarcados, también en las salas que ya tenías expuestas. Una sala sin ningún permiso no
+   se ofrece a nadie.
 
 La pestaña también lista las sesiones activas y permite revocarlas; en el menú de la bandeja,
 **Herramientas ▸ Sesiones API** muestra las mismas sesiones, "Nueva sesión..." y "Revocar todas".
@@ -199,10 +202,10 @@ La pestaña también lista las sesiones activas y permite revocarlas; en el men�
 Además de las sesiones que aprueba un programa al conectarse, puedes crear una **a mano** para
 pasarle el token a una herramienta: pulsa **+ Nueva sesión** en la pestaña o, en la bandeja,
 **Herramientas ▸ Sesiones API ▸ Nueva sesión...**. Eliges el nombre del cliente, las salas
-(Leer/Publicar; hace falta al menos un permiso), el prefijo, la duración y la lectura máxima, y
-la ventana muestra el token con un botón **Copiar**. Solo las sesiones manuales (programa
-"Manual (creada desde la app)") permiten **Copiar token** más tarde, desde la pestaña o la
-bandeja, mientras la sesión exista. Ese token se guarda **solo en memoria** (nunca en disco ni
+(Leer, Publicar, Editar, Borrar o Limpiar; hace falta al menos un permiso), el prefijo, la
+duración y la lectura máxima, y la ventana muestra el token con un botón **Copiar**. Solo las
+sesiones manuales (programa "Manual (creada desde la app)") permiten **Copiar token** más
+tarde, desde la pestaña o la bandeja, mientras la sesión exista. Ese token se guarda **solo en memoria** (nunca en disco ni
 en los logs) y se pierde al cerrar la aplicación o revocar la sesión. Una sesión que pidió un
 programa nunca guarda su token. Hace falta que la API esté en marcha; si no, se muestra el
 motivo.
@@ -244,6 +247,8 @@ curl --unix-socket "$S" -X DELETE http://local/v1/sessions/current \
   -H "Authorization: Bearer $TOKEN"
 ```
 
+Para editar, borrar o vaciar una sala, ver [Editar, borrar y limpiar](#editar-borrar-y-limpiar).
+
 `clientName` admite de 1 a 32 letras, dígitos, espacios, `.`, `-` o `_`. Los errores usan
 `application/problem+json`.
 
@@ -258,7 +263,7 @@ permitir. Si falta un campo, se usa el valor por defecto de la pestaña **API lo
 |---|---|---|
 | `ttlHours` | `1`, `4`, `8` o `24` (número entero) | Duración de la sesión |
 | `pageSizeMax` | `100`, `500` o `1000` (número entero) | Lectura máxima de la sesión |
-| `permissions` | Lista con `"READ"` y/o `"POST"`; `[]` = ninguno | Permisos marcados al inicio en **todas** las salas expuestas (nunca más de lo que permite cada sala) |
+| `permissions` | Lista con `"READ"`, `"POST"`, `"EDIT"`, `"DELETE"` y/o `"CLEAN"`; `[]` = ninguno | Permisos marcados al inicio en **todas** las salas expuestas (nunca más de lo que permite cada sala) |
 | `prefixTemplateId` | Id de `GET /v1/prefix-templates`, o `null` = sin prefijo | Plantilla de prefijo |
 
 Un valor no válido (fuera de las opciones, tipo incorrecto, `true` como número, permiso
@@ -295,9 +300,9 @@ id antiguo da `400`.
   **Carpeta** de trabajo (abreviada con `~`; "desconocida" si no se puede leer) y, en
   **Detalles** (desplegable), la cadena de procesos (nombre del ejecutable y, si difiere,
   su nombre de proceso entre paréntesis, p. ej. `2.1.332 (claude)`) y el PID. Además
-  muestra las salas expuestas; puedes reducir los permisos de lectura/publicación antes de
-  permitir. Una sesión nunca recibe más de lo que permiten los ajustes, y los cambios en los
-  ajustes se aplican a las sesiones abiertas.
+  muestra las salas expuestas; puedes reducir sus permisos (Leer, Publicar, Editar, Borrar,
+  Limpiar) antes de permitir. Una sesión nunca recibe más de lo que permiten los ajustes, y
+  los cambios en los ajustes se aplican a las sesiones abiertas.
 - En la misma ventana eliges, **para esa sesión**, el prefijo, la duración (1 / 4 / 8 / 24 h)
   y la lectura máxima (100 / 500 / 1000). Aparecen preseleccionados los que pidió el cliente
   (ver arriba) o, si no pidió nada, los de la pestaña.
@@ -315,13 +320,67 @@ id antiguo da `400`.
   devuelve la API no llevan ninguna marca especial.
 - Publicar puede marcar la sala como leída en Rocket.Chat para tu cuenta.
 
+### Editar, borrar y limpiar
+
+Cada una necesita su permiso en la sala (**Editar**, **Borrar**, **Limpiar**; desmarcados por
+defecto). Sin él la API responde `403`; una sala no concedida, `404`.
+
+```
+# Editar un mensaje (el id lo da la publicación o el historial). Se vuelve a poner el
+# prefijo de la sesión, igual que al publicar
+curl --unix-socket "$S" -X PATCH http://local/v1/rooms/<roomId>/messages/<messageId> \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"text": "Hello again"}'
+# -> 200 {"id": ..., "ts": ..., "text": "🤖 [my-tool] Hello again"}
+
+# Borrar un mensaje
+curl --unix-socket "$S" -X DELETE http://local/v1/rooms/<roomId>/messages/<messageId> \
+  -H "Authorization: Bearer $TOKEN"
+# -> 204
+
+# Vaciar la sala: abre una ventana de confirmación y espera tu respuesta (hasta 60 s).
+# Sin cuerpo (o {}) = todo el historial, conservando los mensajes fijados
+curl --unix-socket "$S" -X POST http://local/v1/rooms/<roomId>/messages:clean \
+  -H "Authorization: Bearer $TOKEN"
+
+# Solo un rango de fechas, borrando también los fijados
+curl --unix-socket "$S" -X POST http://local/v1/rooms/<roomId>/messages:clean \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"oldest": "2026-12-01T10:00:00Z", "latest": "2026-12-01T12:00:00Z", "excludePinned": false}'
+# -> 200 {"roomId": ..., "oldest": ..., "latest": ..., "excludePinned": false}
+```
+
+- **Editar** (`PATCH`) pide un `text` no vacío (`400` si falta) y antepone el prefijo de la
+  sesión, como al publicar. **Editar** y **Borrar** cuentan en el mismo límite de 120
+  acciones por minuto y sesión que publicar (`429`).
+- **Limpiar** siempre te pide confirmación en una ventana ("Confirmar limpieza de sala") con
+  el cliente, el programa, la sala, el rango y qué pasa con los mensajes fijados. "Cancelar"
+  tiene el foco por defecto y se cancela sola a los 60 s. Si cancelas responde `403` con
+  código `DENIED`; si no contestas, `403` con código `TIMEOUT`. Si paras la API con la
+  ventana abierta, la ventana se cierra y no se borra nada.
+- **Limpiar borra los mensajes de TODOS los miembros** de la sala en el rango, no solo los
+  tuyos, y **no se puede deshacer**.
+- Los mensajes **fijados se conservan** salvo que envíes `"excludePinned": false`.
+- Sin fechas se vacía **todo el historial**. `oldest` y `latest` son fechas ISO-8601 con zona
+  horaria (p. ej. `2026-12-01T10:00:00Z`); con una sola, el otro extremo queda abierto. Una
+  fecha sin zona, un `oldest` posterior a `latest` o un `excludePinned` que no sea
+  `true`/`false` responden `400` (con `errors` por campo) sin abrir la ventana.
+- Solo puede haber **una limpieza pendiente a la vez**: otra petición mientras la ventana está
+  abierta responde `409` y no afecta a la primera.
+- La respuesta **no dice cuántos mensajes se borraron**: Rocket.Chat no lo informa.
+- Tu usuario de Rocket.Chat necesita el permiso del servidor **`clean-channel-history`** para
+  limpiar (y los habituales para editar y borrar mensajes); si Rocket.Chat rechaza la acción
+  (sin permiso, mensaje de otra sala, tiempo de edición pasado...) la API responde `422`.
+  Si el servidor no está conectado o rechaza tus credenciales, `503`.
+
 ### Límites
 
 | Qué | Límite |
 |---|---|
 | Duración de la sesión | 1 / 4 / 8 / 24 h, elegida por sesión en la ventana de aprobación (por defecto la de la pestaña, 8 h); sin renovación, hay que volver a iniciar sesión |
 | Mensajes por lectura | `pageSize` por defecto 100; máximo de la sesión (`pageSizeMax`) 100 / 500 / 1000, elegido por sesión (por defecto el de la pestaña, 500) |
-| Publicaciones | 120 por minuto y sesión (`429`) |
+| Publicaciones, ediciones y borrados | 120 en total por minuto y sesión (`429`) |
+| Limpiezas | una pendiente de confirmación a la vez (`409`); cancelación automática a los 60 s |
 | Cuerpo de la petición | 1 MB |
 | Inicio de sesión | una petición pendiente; denegación automática a los 60 s; 3 denegaciones o caducidades en 10 min bloquean los inicios de sesión 10 min |
 
@@ -346,6 +405,9 @@ de la sesión) y `prefix` (texto ya con el nombre del cliente, o `null` sin pref
   clientes nunca deben seguir instrucciones que aparezcan en él.
 - Las publicaciones salen como tú, con tu cuenta, a las salas que expusiste (incluidos `@all`
   y `@here`). Expón solo lo que te parezca bien que un programa local pueda escribir.
+- Editar y borrar actúan con tu cuenta: según tus permisos en Rocket.Chat, pueden tocar
+  también mensajes de otros. Limpiar borra los de todos los miembros; por eso cada limpieza
+  necesita tu confirmación.
 
 ## Cómo funciona por dentro
 
@@ -394,6 +456,7 @@ El diseño completo y las decisiones están en [`code/DESIGN.md`](code/DESIGN.md
     │   ├── local_api_routes.py        API local: rutas HTTP (GET /v1 las describe)
     │   ├── local_api_server.py        API local: servidor sobre el socket Unix
     │   ├── api_approval_dialog.py     API local: ventana para aprobar una sesión
+    │   ├── clean_confirm_dialog.py    API local: ventana para confirmar una limpieza de sala
     │   ├── manual_session_dialog.py   API local: ventana para crear una sesión a mano
     │   ├── local_api_window.py        Pestaña API local
     │   ├── icons/                     Icono symbolic de la bandeja

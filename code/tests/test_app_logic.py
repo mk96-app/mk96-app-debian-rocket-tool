@@ -5,11 +5,13 @@ from mk96_app_debian_rocket_tool.app import (
     Application,
     ConnectionRoomService,
     PendingApproval,
+    PendingClean,
     changes_sessions,
 )
 from mk96_app_debian_rocket_tool.local_api_routes import (
     ApiRequest,
     ApprovalRequest,
+    CleanRequest,
     HistoryPage,
     RoomUnavailable,
     SessionRequestOptions,
@@ -45,6 +47,22 @@ class FakeClient:
         if self.error is not None:
             raise self.error
         return {"id": "m1", "ts": "2026-11-30T10:00:00Z"}
+
+    def update_message(self, room_id, message_id, text):
+        self.calls.append(("update", room_id, message_id, text))
+        if self.error is not None:
+            raise self.error
+        return {"id": message_id, "ts": "2026-11-30T11:00:00Z", "text": text}
+
+    def delete_message(self, room_id, message_id):
+        self.calls.append(("delete", room_id, message_id))
+        if self.error is not None:
+            raise self.error
+
+    def clean_history(self, room_id, oldest, latest, exclude_pinned):
+        self.calls.append(("clean", room_id, oldest, latest, exclude_pinned))
+        if self.error is not None:
+            raise self.error
 
 
 def _service(client, connected=True):
@@ -87,30 +105,58 @@ def test_room_service_post_sends_text_unchanged_to_rocket_room():
     assert result == {"id": "m1", "ts": "2026-11-30T10:00:00Z"}
 
 
+_ROOM_CALLS = (
+    lambda service: service.history(EXPOSURE, 10, None),
+    lambda service: service.post(EXPOSURE, "hola"),
+    lambda service: service.edit(EXPOSURE, "m7", "hola"),
+    lambda service: service.delete(EXPOSURE, "m7"),
+    lambda service: service.clean(EXPOSURE, "1970-01-01T00:00:00Z", "2026-12-01T10:00:00Z", True),
+)
+
+
 @pytest.mark.parametrize(
     "connections", [{}, {"srv-1": {"rest_client": FakeClient(), "connected": False}}]
 )
 def test_room_service_without_connected_server_raises_room_unavailable(connections):
     service = ConnectionRoomService(connections.get)
-    with pytest.raises(RoomUnavailable):
-        service.history(EXPOSURE, 10, None)
-    with pytest.raises(RoomUnavailable):
-        service.post(EXPOSURE, "hola")
+    for call in _ROOM_CALLS:
+        with pytest.raises(RoomUnavailable):
+            call(service)
 
 
 def test_room_service_auth_error_becomes_room_unavailable():
     service = _service(FakeClient(error=AuthError("401", status=401)))
-    with pytest.raises(RoomUnavailable):
-        service.history(EXPOSURE, 10, None)
-    with pytest.raises(RoomUnavailable):
-        service.post(EXPOSURE, "hola")
+    for call in _ROOM_CALLS:
+        with pytest.raises(RoomUnavailable):
+            call(service)
 
 
 def test_room_service_other_rest_errors_propagate():
     service = _service(FakeClient(error=RestApiError("bad", status=400)))
-    with pytest.raises(RestApiError) as info:
-        service.post(EXPOSURE, "hola")
-    assert info.type is RestApiError and info.value.status == 400
+    for call in _ROOM_CALLS[1:]:  # every write; history maps no differently
+        with pytest.raises(RestApiError) as info:
+            call(service)
+        assert info.type is RestApiError and info.value.status == 400
+
+
+def test_room_service_edit_updates_message_in_rocket_room():
+    client = FakeClient()
+    result = _service(client).edit(EXPOSURE, "m7", "🤖 [cli] corregido")
+    assert client.calls == [("update", "rc-room", "m7", "🤖 [cli] corregido")]
+    assert result == {"id": "m7", "ts": "2026-11-30T11:00:00Z", "text": "🤖 [cli] corregido"}
+
+
+def test_room_service_delete_deletes_message_in_rocket_room():
+    client = FakeClient()
+    assert _service(client).delete(EXPOSURE, "m7") is None
+    assert client.calls == [("delete", "rc-room", "m7")]
+
+
+def test_room_service_clean_passes_range_and_pinned_flag():
+    client = FakeClient()
+    oldest, latest = "1970-01-01T00:00:00Z", "2026-12-01T10:00:00Z"
+    assert _service(client).clean(EXPOSURE, oldest, latest, False) is None
+    assert client.calls == [("clean", "rc-room", oldest, latest, False)]
 
 
 def _request(method, path):
@@ -178,6 +224,7 @@ def _app(generation=1):
     application = Application.__new__(Application)  # no GTK: only the approval state
     application._api_generation = generation
     application._pending_approval = None
+    application._pending_clean = None
     return application
 
 
@@ -263,6 +310,178 @@ def test_pending_approval_timeout_returns_no_options_and_schedules_close(monkeyp
     pending = scheduled[1][1]
     assert isinstance(pending, PendingApproval) and pending.abandoned
     assert pending.request is request
+
+
+# -- clean confirmation (request thread and main-thread side, without GTK) ----------------
+
+CLEAN_REQUEST = CleanRequest(
+    client_name="cli",
+    program="curl",
+    cwd="/home/u/p",
+    pid=42,
+    exposure=EXPOSURE,
+    oldest="1970-01-01T00:00:00Z",
+    latest="2026-12-01T10:00:00Z",
+    exclude_pinned=True,
+    whole_history=True,
+)
+
+
+class RecordingCleanDialog:
+    def __init__(self, request, on_done):
+        self.request = request
+        self.on_done = on_done
+        self.closed = 0
+        RecordingCleanDialog.created.append(self)
+
+    def close_without_result(self):
+        self.closed += 1
+
+
+@pytest.fixture
+def recording_clean_dialog(monkeypatch):
+    RecordingCleanDialog.created = []
+    monkeypatch.setattr(app_module, "CleanConfirmDialog", RecordingCleanDialog)
+    return RecordingCleanDialog
+
+
+def test_confirm_clean_timeout_returns_timeout_and_schedules_close(monkeypatch):
+    scheduled = []
+    monkeypatch.setattr(app_module, "CLEAN_WAIT_S", 0)
+    monkeypatch.setattr(app_module.GLib, "idle_add", lambda *args: scheduled.append(args))
+    application = _app()
+    assert application._confirm_clean(CLEAN_REQUEST, 1) == "TIMEOUT"
+    callbacks = [args[0] for args in scheduled]
+    assert callbacks == [application._open_clean_dialog, application._close_abandoned_clean]
+    pending = scheduled[1][1]
+    assert isinstance(pending, PendingClean) and pending.abandoned
+    assert pending.request is CLEAN_REQUEST and pending.generation == 1
+
+
+def test_confirm_clean_returns_the_dialog_decision(monkeypatch, recording_clean_dialog):
+    application = _app()
+
+    def open_now(callback, pending):
+        callback(pending)
+        recording_clean_dialog.created[0].on_done("CONFIRMED")
+
+    monkeypatch.setattr(app_module.GLib, "idle_add", open_now)
+    assert application._confirm_clean(CLEAN_REQUEST, 1) == "CONFIRMED"
+    assert application._pending_clean is None
+
+
+def test_open_clean_dialog_current_generation_opens_and_resolves(recording_clean_dialog):
+    application, pending = _app(), PendingClean(CLEAN_REQUEST, 1)
+    application._open_clean_dialog(pending)
+    (dialog,) = recording_clean_dialog.created
+    assert dialog.request is CLEAN_REQUEST
+    assert application._pending_clean is pending
+    dialog.on_done("DENIED")
+    assert pending.decided.is_set() and pending.result == "DENIED"
+    assert application._pending_clean is None
+
+
+def test_open_clean_dialog_after_api_stopped_denies_without_opening(recording_clean_dialog):
+    application, pending = _app(generation=2), PendingClean(CLEAN_REQUEST, 1)
+    application._open_clean_dialog(pending)
+    assert recording_clean_dialog.created == []
+    assert application._pending_clean is None
+    assert pending.decided.is_set() and pending.result == "DENIED"
+
+
+def test_open_clean_dialog_after_abandon_opens_nothing(recording_clean_dialog):
+    application, pending = _app(), PendingClean(CLEAN_REQUEST, 1)
+    pending.abandon()
+    application._open_clean_dialog(pending)
+    assert recording_clean_dialog.created == []
+    assert application._pending_clean is None
+
+
+def test_open_clean_dialog_constructor_error_denies(monkeypatch, caplog):
+    def broken_dialog(*_args):
+        raise RuntimeError("no display")
+
+    monkeypatch.setattr(app_module, "CleanConfirmDialog", broken_dialog)
+    application, pending = _app(), PendingClean(CLEAN_REQUEST, 1)
+    application._open_clean_dialog(pending)
+    assert pending.decided.is_set() and pending.result == "DENIED"
+    assert application._pending_clean is None
+    assert "clean dialog could not be opened" in caplog.text
+
+
+def test_pending_clean_confirmation_after_abandon_confirms_nothing():
+    pending = PendingClean(CLEAN_REQUEST, 1)
+    assert pending.abandon() is True
+    pending.resolve("CONFIRMED")
+    assert not pending.decided.is_set() and pending.result == "TIMEOUT"
+
+
+def test_pending_clean_abandon_after_decision_keeps_the_decision():
+    pending = PendingClean(CLEAN_REQUEST, 1)
+    pending.resolve("CONFIRMED")
+    assert pending.abandon() is False and pending.result == "CONFIRMED"
+
+
+def test_close_abandoned_clean_closes_open_dialog_without_result(recording_clean_dialog):
+    application, pending = _app(), PendingClean(CLEAN_REQUEST, 1)
+    application._open_clean_dialog(pending)
+    pending.abandon()
+    application._close_abandoned_clean(pending)
+    assert recording_clean_dialog.created[0].closed == 1
+    assert application._pending_clean is None
+
+
+def _stoppable_app():
+    application = _app()
+    application._new_session_dialog = None
+    application._api_server = None
+    application._api_sessions = None
+    application._set_api_status = lambda _text: None
+    application._refresh_api_sessions = lambda: None
+    return application
+
+
+def test_stop_local_api_closes_open_clean_dialog_and_wakes_the_request(recording_clean_dialog):
+    application, pending = _stoppable_app(), PendingClean(CLEAN_REQUEST, 1)
+    application._open_clean_dialog(pending)
+    application._stop_local_api()
+    assert recording_clean_dialog.created[0].closed == 1
+    assert application._pending_clean is None
+    assert pending.decided.is_set() and pending.result in ("DENIED", "TIMEOUT")
+    # a late click on the closed popup confirms nothing
+    recording_clean_dialog.created[0].on_done("CONFIRMED")
+    assert pending.result != "CONFIRMED"
+
+
+def test_start_local_api_wires_clean_confirmation_with_its_generation(monkeypatch):
+    built = {}
+
+    class FakeRoutes:
+        def __init__(self, *args, **kwargs):
+            built["kwargs"] = kwargs
+
+    class FakeServer:
+        def __init__(self, path, handler):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(app_module, "socket_path", lambda _runtime: "/run/x.sock")
+    monkeypatch.setattr(app_module, "prepare_socket_path", lambda _path: "free")
+    monkeypatch.setattr(app_module, "LocalApiRoutes", FakeRoutes)
+    monkeypatch.setattr(app_module, "LocalApiServer", FakeServer)
+    application = _stoppable_app()
+    application._api_generation = 3
+    application._connections = {}
+    application._api_settings = lambda: {}
+    calls = []
+    application._confirm_clean = lambda request, generation: calls.append(
+        (request, generation)
+    ) or "CONFIRMED"
+    application._start_local_api()
+    assert built["kwargs"]["confirm_clean"](CLEAN_REQUEST) == "CONFIRMED"
+    assert calls == [(CLEAN_REQUEST, 3)]
 
 
 class FakeClipboard:

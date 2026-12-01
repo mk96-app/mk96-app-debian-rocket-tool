@@ -2,8 +2,8 @@
 conexiones a Rocket.Chat (puede haber varios servidores conectados a la vez, cada uno con
 su propio polling), conectando el motor de reglas con el sonido y las notificaciones.
 También arranca el planificador de avisos de reuniones, independiente de la conexión a
-Rocket.Chat. Si está activada, sirve además la API local (socket Unix) y pide la
-aprobación de cada sesión con un diálogo.
+Rocket.Chat. Si está activada, sirve además la API local (socket Unix) y pide con un
+diálogo la aprobación de cada sesión y la confirmación de cada limpieza de sala.
 
 Las peticiones de red nunca se hacen en el hilo de GTK: el polling usa su propio hilo
 (ver poller.py) y el resto de acciones pasan por async_utils.run_in_thread."""
@@ -33,12 +33,18 @@ from mk96_app_debian_rocket_tool.api_approval_dialog import (
 )
 from mk96_app_debian_rocket_tool.async_utils import run_in_thread
 from mk96_app_debian_rocket_tool.chat_window import ChatWindow
+from mk96_app_debian_rocket_tool.clean_confirm_dialog import (
+    DECISION_DENIED as CLEAN_DENIED,
+    DECISION_TIMEOUT as CLEAN_TIMEOUT,
+    CleanConfirmDialog,
+)
 from mk96_app_debian_rocket_tool.gtk_helpers import notify_error, notify_message
 from mk96_app_debian_rocket_tool.local_api_routes import (
     ApiRequest,
     ApiResponse,
     HistoryPage,
     ApprovalRequest,
+    CleanRequest,
     LocalApiRoutes,
     RoomUnavailable,
 )
@@ -90,6 +96,8 @@ log = logging.getLogger(__name__)
 
 # A bit longer than the dialog's own 60 s auto-deny, so the dialog normally decides.
 APPROVAL_WAIT_S = 65
+# Same margin over the clean popup's own 60 s auto-cancel.
+CLEAN_WAIT_S = 65
 SESSIONS_PATH = "/v1/sessions"
 SESSION_WRITE_METHODS = ("POST", "DELETE")
 API_STATUS_NO_RUNTIME_DIR = "No se puede iniciar: falta XDG_RUNTIME_DIR."
@@ -145,6 +153,27 @@ class ConnectionRoomService:
         except AuthError as err:
             raise RoomUnavailable("Rocket.Chat rejected the credentials") from err
 
+    def edit(self, exposure: dict, message_id: str, text: str) -> dict:
+        client = self._client(exposure)
+        try:
+            return client.update_message(exposure["room_id"], message_id, text)
+        except AuthError as err:
+            raise RoomUnavailable("Rocket.Chat rejected the credentials") from err
+
+    def delete(self, exposure: dict, message_id: str) -> None:
+        client = self._client(exposure)
+        try:
+            client.delete_message(exposure["room_id"], message_id)
+        except AuthError as err:
+            raise RoomUnavailable("Rocket.Chat rejected the credentials") from err
+
+    def clean(self, exposure: dict, oldest: str, latest: str, exclude_pinned: bool) -> None:
+        client = self._client(exposure)
+        try:
+            client.clean_history(exposure["room_id"], oldest, latest, exclude_pinned)
+        except AuthError as err:
+            raise RoomUnavailable("Rocket.Chat rejected the credentials") from err
+
 
 @dataclass
 class PendingApproval:
@@ -186,6 +215,37 @@ class PendingApproval:
             return True
 
 
+@dataclass
+class PendingClean:
+    """One clean waiting for the owner's confirmation, shared like `PendingApproval` by
+    the request thread that waits and the main thread that shows the popup. The first of
+    `resolve` and `abandon` wins, so a confirmation after giving up deletes nothing."""
+
+    request: CleanRequest
+    generation: int  # API run of the request; a stopped run never opens the popup
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    decided: threading.Event = field(default_factory=threading.Event)
+    result: str = CLEAN_TIMEOUT
+    abandoned: bool = False
+    dialog: CleanConfirmDialog | None = None  # main thread only
+    dialog_done: bool = False  # main thread only: the popup already called on_done
+
+    def resolve(self, decision: str) -> None:
+        with self.lock:
+            if self.abandoned or self.decided.is_set():
+                return
+            self.result = decision
+            self.decided.set()
+
+    def abandon(self) -> bool:
+        """Gives up waiting; False when a decision had already arrived."""
+        with self.lock:
+            if self.decided.is_set():
+                return False
+            self.abandoned = True
+            return True
+
+
 class Application:
     def __init__(self):
         self._config = config_module.load_config()
@@ -208,6 +268,7 @@ class Application:
         self._api_status: str | None = None  # error shown in the tab, None when fine
         self._api_rows: list[tuple[str, tuple[str, str], bool]] = []
         self._pending_approval: PendingApproval | None = None
+        self._pending_clean: PendingClean | None = None  # clean popup on screen
         # Bumped on every stop, so approvals queued by a stopped run are refused.
         self._api_generation = 0
 
@@ -725,8 +786,7 @@ class Application:
             ConnectionRoomService(self._connections.get),
             lambda request: self._request_approval(request, generation),
             path,
-            # Task 5 wires the confirmation popup; until then every clean is denied.
-            confirm_clean=lambda request: "DENIED",
+            confirm_clean=lambda request: self._confirm_clean(request, generation),
         )
         server = LocalApiServer(path, lambda request: self._handle_api_request(routes, request))
         try:
@@ -741,9 +801,11 @@ class Application:
         self._refresh_api_sessions()
 
     def _stop_local_api(self) -> None:
-        """Stops the server, drops every session and denies a pending approval."""
+        """Stops the server, drops every session, denies a pending approval and cancels a
+        pending clean."""
         self._api_generation += 1
         self._deny_pending_approval()
+        self._cancel_pending_clean()
         dialog, self._new_session_dialog = self._new_session_dialog, None
         if dialog is not None:
             dialog.destroy()
@@ -946,6 +1008,60 @@ class Application:
         pending, self._pending_approval = self._pending_approval, None
         if pending is not None and pending.dialog is not None and not pending.dialog_done:
             pending.dialog.response(Gtk.ResponseType.CANCEL)
+
+    def _confirm_clean(self, request: CleanRequest, generation: int) -> str:
+        """`CleanConfirmFn` of the routes. Runs on a request thread: shows the popup on the
+        main thread and waits for its decision, at most CLEAN_WAIT_S. Only "CONFIRMED"
+        lets the routes delete anything."""
+        pending = PendingClean(request, generation)
+        GLib.idle_add(self._open_clean_dialog, pending)
+        if pending.decided.wait(CLEAN_WAIT_S) or not pending.abandon():
+            return pending.result
+        log.warning("Local API clean got no answer in %d s; closing the popup", CLEAN_WAIT_S)
+        GLib.idle_add(self._close_abandoned_clean, pending)
+        return CLEAN_TIMEOUT
+
+    def _open_clean_dialog(self, pending: PendingClean) -> bool:
+        """Main thread (idle callback)."""
+        if pending.abandoned:
+            return GLib.SOURCE_REMOVE
+        if pending.generation != self._api_generation:
+            log.info("Local API clean refused: the API was stopped before it was shown")
+            pending.resolve(CLEAN_DENIED)
+            return GLib.SOURCE_REMOVE
+
+        def on_done(decision: str) -> None:
+            pending.dialog_done = True
+            if self._pending_clean is pending:
+                self._pending_clean = None
+            pending.resolve(decision)
+
+        try:
+            pending.dialog = CleanConfirmDialog(pending.request, on_done)
+        except Exception:  # noqa: BLE001 - idle callback: nobody else would see it
+            log.exception("Local API clean dialog could not be opened; refusing the clean")
+            pending.resolve(CLEAN_DENIED)
+            return GLib.SOURCE_REMOVE
+        self._pending_clean = pending
+        return GLib.SOURCE_REMOVE
+
+    def _close_abandoned_clean(self, pending: PendingClean) -> bool:
+        # `abandoned` is set, so nothing the popup could still decide would count.
+        if self._pending_clean is pending:
+            self._pending_clean = None
+        if pending.dialog is not None and not pending.dialog_done:
+            pending.dialog.close_without_result()
+        return GLib.SOURCE_REMOVE
+
+    def _cancel_pending_clean(self) -> None:
+        """API switched off: closes the popup and wakes the waiting request with
+        "TIMEOUT" (the owner gave no answer), so nothing is deleted."""
+        pending, self._pending_clean = self._pending_clean, None
+        if pending is None:
+            return
+        pending.resolve(CLEAN_TIMEOUT)
+        if pending.dialog is not None and not pending.dialog_done:
+            pending.dialog.close_without_result()
 
     def shutdown(self) -> None:
         self._stop_local_api()
