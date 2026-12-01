@@ -18,6 +18,9 @@ from gi.repository import GLib, Gtk, Pango
 from mk96_app_debian_rocket_tool.config import API_READ_LIMIT_OPTIONS, API_TTL_HOURS_OPTIONS
 from mk96_app_debian_rocket_tool.local_api_routes import ApprovalRequest, SessionRequestOptions
 from mk96_app_debian_rocket_tool.local_api_sessions import (
+    PERMISSION_CLEAN,
+    PERMISSION_DELETE,
+    PERMISSION_EDIT,
     PERMISSION_POST,
     PERMISSION_READ,
     Grant,
@@ -39,7 +42,13 @@ REQUESTED_MARK = "(solicitado)"
 TEMPLATE_MAX_CHARS = 40  # the template combo ellipsizes past this, so it never widens the dialog
 # Permission columns of the rooms grids (name, header). A permission without a column is
 # never ticked from a grid.
-GRID_PERMISSIONS = ((PERMISSION_READ, "Leer"), (PERMISSION_POST, "Publicar"))
+GRID_PERMISSIONS = (
+    (PERMISSION_READ, "Leer"),
+    (PERMISSION_POST, "Publicar"),
+    (PERMISSION_EDIT, "Editar"),
+    (PERMISSION_DELETE, "Borrar"),
+    (PERMISSION_CLEAN, "Limpiar"),
+)
 
 
 def grants_from_selection(

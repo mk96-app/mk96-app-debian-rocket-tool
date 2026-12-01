@@ -1,5 +1,5 @@
 """Settings tab "API local": the owner turns the local API on, picks which rooms are
-exposed (per server) with read/post permissions, sets the limits and sees/revokes the
+exposed (per server) with per-room permissions (read, post, edit, delete, clean), sets the limits and sees/revokes the
 active sessions. It only edits the config and reports through callbacks; the app owns
 the server and the sessions."""
 
@@ -13,7 +13,11 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import GLib, Gtk, Pango
 
-from mk96_app_debian_rocket_tool.api_approval_dialog import NO_PREFIX_LABEL, short_path
+from mk96_app_debian_rocket_tool.api_approval_dialog import (
+    GRID_PERMISSIONS,
+    NO_PREFIX_LABEL,
+    short_path,
+)
 from mk96_app_debian_rocket_tool.config import (
     API_READ_LIMIT_OPTIONS,
     API_TTL_HOURS_OPTIONS,
@@ -32,8 +36,6 @@ from mk96_app_debian_rocket_tool.gtk_helpers import open_room_picker
 from mk96_app_debian_rocket_tool.local_api_server import socket_path
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     PERMISSION_CONFIG_KEYS,
-    PERMISSION_POST,
-    PERMISSION_READ,
     PERMISSIONS,
     Session,
 )
@@ -264,7 +266,7 @@ class LocalApiWindow(Gtk.Box):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         header.pack_start(_section_title("Salas expuestas"), True, True, 0)
-        for text in ("Leer", "Publicar"):
+        for _permission, text in GRID_PERMISSIONS:
             column = Gtk.Label(label=text)
             column.set_size_request(70, -1)
             header.pack_start(column, False, False, 0)
@@ -305,27 +307,24 @@ class LocalApiWindow(Gtk.Box):
         label.set_ellipsize(Pango.EllipsizeMode.END)
         row.pack_start(label, True, True, 0)
 
-        read_key = PERMISSION_CONFIG_KEYS[PERMISSION_READ]
-        post_key = PERMISSION_CONFIG_KEYS[PERMISSION_POST]
-        read_check = Gtk.CheckButton()
-        read_check.set_active(exposure[read_key])
-        read_check.set_size_request(70, -1)
-        post_check = Gtk.CheckButton()
-        post_check.set_active(exposure[post_key])
-        post_check.set_size_request(70, -1)
+        checks: dict[str, Gtk.CheckButton] = {}
+        for permission, _title in GRID_PERMISSIONS:
+            check = Gtk.CheckButton()
+            check.set_active(exposure[PERMISSION_CONFIG_KEYS[permission]])
+            check.set_size_request(70, -1)
+            checks[PERMISSION_CONFIG_KEYS[permission]] = check
 
         def on_permissions_toggled(_widget) -> None:
             set_exposure_permissions(
                 self._config,
                 exposure["id"],
-                {read_key: read_check.get_active(), post_key: post_check.get_active()},
+                {key: check.get_active() for key, check in checks.items()},
             )
             self._emit_config_changed()
 
-        read_check.connect("toggled", on_permissions_toggled)
-        post_check.connect("toggled", on_permissions_toggled)
-        row.pack_start(read_check, False, False, 0)
-        row.pack_start(post_check, False, False, 0)
+        for check in checks.values():
+            check.connect("toggled", on_permissions_toggled)
+            row.pack_start(check, False, False, 0)
 
         remove_button = Gtk.Button(label="Quitar")
         remove_button.get_style_context().add_class("destructive-action")

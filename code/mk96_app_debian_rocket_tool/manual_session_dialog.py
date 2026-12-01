@@ -1,6 +1,6 @@
 """Dialog where the owner creates a local API session by hand.
 
-For handing a token to a tool yourself: pick the client name, rooms (Leer/Publicar),
+For handing a token to a tool yourself: pick the client name, rooms (Leer, Publicar, Editar, Borrar, Limpiar),
 prefix template, duration and read limit, press "Crear" and the dialog shows the token
 with a "Copiar" button. Creating the session is up to the `on_create` callback; the
 token is never logged.

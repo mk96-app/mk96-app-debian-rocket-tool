@@ -183,3 +183,15 @@ def test_initial_selection_requested_template_deleted_meanwhile_falls_back_to_de
     result = _initial([_exposure("a", True, True)], requested)
     assert result["template_id"] == "t1"
     assert result["requested"]["template"] is False
+
+
+def test_grid_shows_the_five_permissions_in_order():
+    from mk96_app_debian_rocket_tool.api_approval_dialog import GRID_PERMISSIONS
+
+    assert GRID_PERMISSIONS == (
+        ("READ", "Leer"),
+        ("POST", "Publicar"),
+        ("EDIT", "Editar"),
+        ("DELETE", "Borrar"),
+        ("CLEAN", "Limpiar"),
+    )
