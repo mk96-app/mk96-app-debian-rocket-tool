@@ -2,9 +2,11 @@ import pytest
 
 from mk96_app_debian_rocket_tool.config import (
     add_exposure,
+    add_template,
     default_config,
     find_exposure,
     find_room_rule,
+    find_template,
     get_active_servers,
     normalize_api_local,
     normalize_rule,
@@ -12,10 +14,13 @@ from mk96_app_debian_rocket_tool.config import (
     parse_config,
     remove_exposure,
     remove_server_exposures,
+    remove_template,
     rules_for_server,
     serialize_config,
+    set_default_template,
     set_exposure_permissions,
     set_server_active,
+    update_template,
 )
 from mk96_app_debian_rocket_tool.meetings import normalize_meeting
 
@@ -28,12 +33,19 @@ def test_default_config_is_empty():
     assert config["reuniones"] == []
 
 
+def _without_template_ids(config):
+    """Default templates get random ids, so compare configs without them."""
+    api = config["api_local"]
+    templates = [{k: v for k, v in t.items() if k != "id"} for t in api["plantillas"]]
+    return {**config, "api_local": {**api, "plantillas": templates, "plantilla_defecto": None}}
+
+
 def test_parse_config_empty_text_returns_default():
-    assert parse_config("") == default_config()
+    assert _without_template_ids(parse_config("")) == _without_template_ids(default_config())
 
 
 def test_parse_config_none_returns_default():
-    assert parse_config(None) == default_config()
+    assert _without_template_ids(parse_config(None)) == _without_template_ids(default_config())
 
 
 def test_parse_config_normalizes_servers():
@@ -260,11 +272,17 @@ def test_serialize_and_parse_roundtrip_includes_meetings():
 
 
 def test_default_config_has_api_local_off_and_empty():
+    api = default_config()["api_local"]
     assert default_config()["api_local"] == {
         "activa": False,
         "ttl_horas": 8,
         "max_mensajes_lectura": 500,
         "salas": [],
+        "plantillas": [
+            {"id": api["plantillas"][0]["id"], "nombre": "Robot con cliente", "texto": "🤖 [{cliente}] "},
+            {"id": api["plantillas"][1]["id"], "nombre": "Robot", "texto": "🤖 "},
+        ],
+        "plantilla_defecto": api["plantillas"][0]["id"],
     }
 
 
@@ -349,3 +367,74 @@ def test_remove_server_exposures_only_drops_that_server():
 @pytest.mark.parametrize("value", ["false", 1, None])
 def test_normalize_api_local_activa_must_be_boolean_true(value):
     assert normalize_api_local({"activa": value})["activa"] is False
+
+
+def test_api_local_without_templates_gets_two_defaults_first_is_default():
+    api = normalize_api_local({})
+    assert [(t["nombre"], t["texto"]) for t in api["plantillas"]] == [
+        ("Robot con cliente", "🤖 [{cliente}] "),
+        ("Robot", "🤖 "),
+    ]
+    assert all(t["id"] for t in api["plantillas"])
+    assert api["plantilla_defecto"] == api["plantillas"][0]["id"]
+
+
+def test_empty_template_list_stays_empty():
+    api = normalize_api_local({"plantillas": [], "plantilla_defecto": "x"})
+    assert api["plantillas"] == []
+    assert api["plantilla_defecto"] is None
+
+
+def test_template_missing_keys_is_dropped():
+    api = normalize_api_local(
+        {
+            "plantillas": [
+                {"id": "a", "nombre": "ok", "texto": "t"},
+                {"id": "b", "nombre": "no text"},
+                {"id": "c", "texto": "no name"},
+                {"id": "d", "nombre": 1, "texto": "t"},
+                {"id": "e", "nombre": "n", "texto": None},
+                "garbage",
+            ],
+            "plantilla_defecto": "a",
+        }
+    )
+    assert api["plantillas"] == [{"id": "a", "nombre": "ok", "texto": "t"}]
+    assert api["plantilla_defecto"] == "a"
+
+
+def test_template_without_id_gets_one():
+    api = normalize_api_local({"plantillas": [{"nombre": "n", "texto": "t"}]})
+    assert api["plantillas"][0]["id"]
+
+
+def test_dangling_default_becomes_none():
+    api = normalize_api_local(
+        {"plantillas": [{"id": "a", "nombre": "n", "texto": "t"}], "plantilla_defecto": "gone"}
+    )
+    assert api["plantilla_defecto"] is None
+
+
+def test_remove_default_template_clears_default():
+    config = default_config()
+    default_id = config["api_local"]["plantilla_defecto"]
+    remove_template(config, default_id)
+    assert find_template(config, default_id) is None
+    assert config["api_local"]["plantilla_defecto"] is None
+    assert len(config["api_local"]["plantillas"]) == 1
+
+
+def test_add_update_remove_template():
+    config = default_config()
+    template = add_template(config, "Mine", "[{cliente}] ")
+    assert find_template(config, template["id"]) == template
+    update_template(config, template["id"], "Renamed", "x ")
+    assert find_template(config, template["id"])["nombre"] == "Renamed"
+    assert find_template(config, template["id"])["texto"] == "x "
+    set_default_template(config, template["id"])
+    assert config["api_local"]["plantilla_defecto"] == template["id"]
+    set_default_template(config, None)
+    assert config["api_local"]["plantilla_defecto"] is None
+    remove_template(config, template["id"])
+    assert find_template(config, template["id"]) is None
+    update_template(config, "missing", "a", "b")

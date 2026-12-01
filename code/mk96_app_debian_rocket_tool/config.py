@@ -81,11 +81,36 @@ def normalize_exposure(raw: dict) -> dict:
     }
 
 
+def default_templates() -> list[dict]:
+    return [
+        {"id": str(uuid.uuid4()), "nombre": "Robot con cliente", "texto": "🤖 [{cliente}] "},
+        {"id": str(uuid.uuid4()), "nombre": "Robot", "texto": "🤖 "},
+    ]
+
+
+def normalize_template(raw: object) -> dict | None:
+    """Plantilla de prefijo válida, o None si no es un dict con nombre y texto str."""
+    if not isinstance(raw, dict):
+        return None
+    nombre, texto = raw.get("nombre"), raw.get("texto")
+    if not isinstance(nombre, str) or not isinstance(texto, str):
+        return None
+    return {"id": raw.get("id") or str(uuid.uuid4()), "nombre": nombre, "texto": texto}
+
+
 def normalize_api_local(raw: dict | None) -> dict:
     """Sección api_local con valores por defecto; opciones inválidas vuelven al defecto."""
     raw = raw or {}
     ttl = raw.get("ttl_horas")
     limit = raw.get("max_mensajes_lectura")
+    if "plantillas" in raw and raw["plantillas"] is not None:
+        templates = [t for t in map(normalize_template, raw["plantillas"] or []) if t]
+        default_id = raw.get("plantilla_defecto")
+        if default_id not in {t["id"] for t in templates}:
+            default_id = None
+    else:
+        templates = default_templates()
+        default_id = templates[0]["id"]
     return {
         "activa": raw.get("activa") is True,
         "ttl_horas": ttl if ttl in API_TTL_HOURS_OPTIONS else API_DEFAULT_TTL_HOURS,
@@ -93,6 +118,8 @@ def normalize_api_local(raw: dict | None) -> dict:
             limit if limit in API_READ_LIMIT_OPTIONS else API_DEFAULT_READ_LIMIT
         ),
         "salas": [normalize_exposure(s) for s in raw.get("salas", []) or []],
+        "plantillas": templates,
+        "plantilla_defecto": default_id,
     }
 
 
@@ -204,3 +231,31 @@ def set_exposure_permissions(config: dict, exposure_id: str, leer: bool, publica
     if exposure is not None:
         exposure["leer"] = leer
         exposure["publicar"] = publicar
+
+
+def find_template(config: dict, template_id: str) -> dict | None:
+    return next((t for t in config["api_local"]["plantillas"] if t["id"] == template_id), None)
+
+
+def add_template(config: dict, nombre: str, texto: str) -> dict:
+    template = {"id": str(uuid.uuid4()), "nombre": nombre, "texto": texto}
+    config["api_local"]["plantillas"].append(template)
+    return template
+
+
+def update_template(config: dict, template_id: str, nombre: str, texto: str) -> None:
+    template = find_template(config, template_id)
+    if template is not None:
+        template["nombre"] = nombre
+        template["texto"] = texto
+
+
+def remove_template(config: dict, template_id: str) -> None:
+    api = config["api_local"]
+    api["plantillas"] = [t for t in api["plantillas"] if t["id"] != template_id]
+    if api["plantilla_defecto"] == template_id:
+        api["plantilla_defecto"] = None
+
+
+def set_default_template(config: dict, template_id: str | None) -> None:
+    config["api_local"]["plantilla_defecto"] = template_id

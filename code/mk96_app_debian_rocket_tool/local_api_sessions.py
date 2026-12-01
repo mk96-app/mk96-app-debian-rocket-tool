@@ -205,3 +205,10 @@ def sanitize_client_name(name: object) -> str | None:
         return None
     trimmed = name.strip()
     return trimmed if CLIENT_NAME_RE.fullmatch(trimmed) else None
+
+
+def render_prefix(template_text: str | None, client_name: str) -> str:
+    """Fill the `{cliente}` placeholder; any other brace stays literal. None means no prefix."""
+    if template_text is None:
+        return ""
+    return template_text.replace("{cliente}", client_name)

@@ -8,6 +8,7 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     PostRateLimiter,
     SessionStore,
     effective_grant,
+    render_prefix,
     sanitize_client_name,
 )
 
@@ -141,3 +142,16 @@ def test_sanitize_client_name(raw, expected):
 def test_effective_grant_non_boolean_exposure_values_deny(value):
     exposure = {"id": "r1", "leer": value, "publicar": value}
     assert effective_grant(Grant("r1", True, True), exposure) is None
+
+
+@pytest.mark.parametrize(
+    ("template", "client", "expected"),
+    [
+        ("🤖 [{cliente}] ", "claude", "🤖 [claude] "),
+        ("[Bot] ", "x", "[Bot] "),
+        ("{x} {", "c", "{x} {"),
+        (None, "c", ""),
+    ],
+)
+def test_render_prefix(template, client, expected):
+    assert render_prefix(template, client) == expected
