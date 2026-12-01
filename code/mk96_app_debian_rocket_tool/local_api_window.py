@@ -19,7 +19,9 @@ from mk96_app_debian_rocket_tool.config import (
     API_TTL_HOURS_OPTIONS,
     add_exposure,
     add_template,
+    all_templates,
     find_template,
+    is_builtin_template,
     remove_exposure,
     remove_template,
     set_default_template,
@@ -391,7 +393,7 @@ class LocalApiWindow(Gtk.Box):
 
     def _refresh_templates(self, select_id: str | None = None) -> None:
         """Rebuilds the list and the default combo from the current config."""
-        templates = self._config["api_local"]["plantillas"]
+        templates = all_templates(self._config["api_local"])
         if select_id is None:
             select_id = self._selected_template_id()
         self._template_row_ids = {}
@@ -427,9 +429,10 @@ class LocalApiWindow(Gtk.Box):
         return self._template_row_ids.get(row) if row is not None else None
 
     def _refresh_template_buttons(self) -> None:
-        has_selection = self._selected_template_id() is not None
-        self._edit_template_button.set_sensitive(has_selection)
-        self._delete_template_button.set_sensitive(has_selection)
+        selected = self._selected_template_id()
+        editable = selected is not None and not is_builtin_template(selected)
+        self._edit_template_button.set_sensitive(editable)
+        self._delete_template_button.set_sensitive(editable)
 
     def _ask_template(self, title: str, nombre: str = "", texto: str = "") -> tuple[str, str] | None:
         dialog = Gtk.Dialog(title=title, transient_for=self.get_toplevel(), modal=True)

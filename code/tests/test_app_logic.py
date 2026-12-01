@@ -207,7 +207,9 @@ def test_open_approval_dialog_passes_snapshot_defaults_and_requested_options(
     pending = _pending(api_settings=API_SETTINGS, requested=REQUESTED)
     application._open_approval_dialog(pending)
     dialog = recording_dialog.created[0]
-    assert dialog.templates == API_SETTINGS["plantillas"]
+    # built-ins first, then the snapshot's custom templates
+    assert [t["id"] for t in dialog.templates] == ["client-bot", "bot", "robot"]
+    assert dialog.templates[2] == API_SETTINGS["plantillas"][0]
     assert dialog.default_template_id == "robot"
     assert (dialog.ttl, dialog.max_read) == (24, 100)
     assert dialog.request.requested == REQUESTED

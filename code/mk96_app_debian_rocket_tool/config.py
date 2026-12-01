@@ -81,13 +81,27 @@ def normalize_exposure(raw: dict) -> dict:
     }
 
 
-def default_templates() -> list[dict]:
-    """Plantillas por defecto con ids fijos, para que los clientes de la API puedan
-    pedirlas por id (`prefixTemplateId`) en cualquier equipo."""
-    return [
-        {"id": "robot-cliente", "nombre": "Robot con cliente", "texto": "🤖 [{cliente}] "},
-        {"id": "robot", "nombre": "Robot", "texto": "🤖 "},
-    ]
+BUILTIN_TEMPLATES: tuple[dict, ...] = (
+    {"id": "client-bot", "nombre": "ClientBot", "texto": "🤖 [{cliente}] "},
+    {"id": "bot", "nombre": "Bot", "texto": "🤖 "},
+)
+DEFAULT_TEMPLATE_ID = BUILTIN_TEMPLATES[0]["id"]
+# Ids the built-ins had before they became fixed constants; a saved default using one
+# of them is mapped to its built-in successor.
+_OLD_DEFAULT_TEMPLATE_IDS = {"robot-cliente": "client-bot", "robot": "bot"}
+
+
+def is_builtin_template(template_id: str) -> bool:
+    return any(t["id"] == template_id for t in BUILTIN_TEMPLATES)
+
+
+def all_templates(api_local: dict) -> list[dict]:
+    """Built-in templates first, then the owner's custom ones; plain `{id, nombre, texto}`
+    dicts. `plantillas` (custom only) that is not a list counts as no custom templates."""
+    custom = api_local.get("plantillas")
+    return [dict(t) for t in BUILTIN_TEMPLATES] + (
+        [dict(t) for t in custom] if isinstance(custom, list) else []
+    )
 
 
 def normalize_template(raw: object) -> dict | None:
@@ -108,20 +122,24 @@ def normalize_api_local(raw: dict | None) -> dict:
     raw = raw or {}
     ttl = raw.get("ttl_horas")
     limit = raw.get("max_mensajes_lectura")
-    if isinstance(raw.get("plantillas"), list):
-        templates = []
-        seen: set[str] = set()
-        for template in filter(None, map(normalize_template, raw["plantillas"])):
-            if template["id"] in seen:
-                template["id"] = str(uuid.uuid4())  # later duplicate gets a fresh id
-            seen.add(template["id"])
-            templates.append(template)
-        default_id = raw.get("plantilla_defecto")
+    templates = []
+    seen: set[str] = {t["id"] for t in BUILTIN_TEMPLATES}
+    stored = raw.get("plantillas")
+    for template in filter(None, map(normalize_template, stored if isinstance(stored, list) else [])):
+        if is_builtin_template(template["id"]) or template["id"] in _OLD_DEFAULT_TEMPLATE_IDS:
+            continue  # built-ins are code constants; stale copies of them are dropped
+        if template["id"] in seen:
+            template["id"] = str(uuid.uuid4())  # later duplicate gets a fresh id
+        seen.add(template["id"])
+        templates.append(template)
+    if "plantilla_defecto" not in raw:
+        default_id = DEFAULT_TEMPLATE_ID
+    else:
+        default_id = raw["plantilla_defecto"]
+        if isinstance(default_id, str):
+            default_id = _OLD_DEFAULT_TEMPLATE_IDS.get(default_id, default_id)
         if not isinstance(default_id, str) or default_id not in seen:
             default_id = None
-    else:
-        templates = default_templates()
-        default_id = templates[0]["id"]
     return {
         "activa": raw.get("activa") is True,
         "ttl_horas": ttl if ttl in API_TTL_HOURS_OPTIONS else API_DEFAULT_TTL_HOURS,
@@ -245,7 +263,8 @@ def set_exposure_permissions(config: dict, exposure_id: str, leer: bool, publica
 
 
 def find_template(config: dict, template_id: str) -> dict | None:
-    return next((t for t in config["api_local"]["plantillas"] if t["id"] == template_id), None)
+    """Built-in or custom template with that id (a copy for built-ins)."""
+    return next((t for t in all_templates(config["api_local"]) if t["id"] == template_id), None)
 
 
 def add_template(config: dict, nombre: str, texto: str) -> dict:
@@ -255,13 +274,17 @@ def add_template(config: dict, nombre: str, texto: str) -> dict:
 
 
 def update_template(config: dict, template_id: str, nombre: str, texto: str) -> None:
-    template = find_template(config, template_id)
+    if is_builtin_template(template_id):
+        raise ValueError("Built-in templates cannot be edited.")
+    template = next((t for t in config["api_local"]["plantillas"] if t["id"] == template_id), None)
     if template is not None:
         template["nombre"] = nombre
         template["texto"] = texto
 
 
 def remove_template(config: dict, template_id: str) -> None:
+    if is_builtin_template(template_id):
+        raise ValueError("Built-in templates cannot be removed.")
     api = config["api_local"]
     api["plantillas"] = [t for t in api["plantillas"] if t["id"] != template_id]
     if api["plantilla_defecto"] == template_id:

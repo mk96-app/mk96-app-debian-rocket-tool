@@ -17,7 +17,12 @@ from http import HTTPStatus
 from typing import Protocol
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from mk96_app_debian_rocket_tool.config import API_READ_LIMIT_OPTIONS, API_TTL_HOURS_OPTIONS
+from mk96_app_debian_rocket_tool.config import (
+    API_READ_LIMIT_OPTIONS,
+    API_TTL_HOURS_OPTIONS,
+    all_templates,
+    is_builtin_template,
+)
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     LOGIN_LOCKED,
     LOGIN_PENDING,
@@ -295,7 +300,7 @@ def parse_requested_options(body: dict, settings: dict) -> SessionRequestOptions
 
     template_requested = "prefixTemplateId" in body
     template_id = body.get("prefixTemplateId")
-    template_ids = {t["id"] for t in settings.get("plantillas") or []}
+    template_ids = {t["id"] for t in all_templates(settings)}
     if template_requested and template_id is not None and (
         not isinstance(template_id, str) or template_id not in template_ids
     ):
@@ -605,8 +610,13 @@ class LocalApiRoutes:
     def _prefix_templates(self, request: ApiRequest, _room_id: str) -> ApiResponse:
         settings = self._get_settings()
         items = [
-            {"id": t["id"], "name": t["nombre"], "text": t["texto"]}
-            for t in settings.get("plantillas") or []
+            {
+                "id": t["id"],
+                "name": t["nombre"],
+                "text": t["texto"],
+                "builtIn": is_builtin_template(t["id"]),
+            }
+            for t in all_templates(settings)
         ]
         return _json(200, {"items": items, "defaultId": settings.get("plantilla_defecto")})
 

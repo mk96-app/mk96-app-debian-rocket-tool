@@ -5,12 +5,15 @@ import yaml
 
 from mk96_app_debian_rocket_tool.config import (
     add_exposure,
+    BUILTIN_TEMPLATES,
     add_template,
+    all_templates,
     default_config,
     find_exposure,
     find_room_rule,
     find_template,
     get_active_servers,
+    is_builtin_template,
     normalize_api_local,
     normalize_rule,
     normalize_server,
@@ -274,11 +277,8 @@ def test_default_config_has_api_local_off_and_empty():
         "ttl_horas": 8,
         "max_mensajes_lectura": 500,
         "salas": [],
-        "plantillas": [
-            {"id": "robot-cliente", "nombre": "Robot con cliente", "texto": "🤖 [{cliente}] "},
-            {"id": "robot", "nombre": "Robot", "texto": "🤖 "},
-        ],
-        "plantilla_defecto": "robot-cliente",
+        "plantillas": [],
+        "plantilla_defecto": "client-bot",
     }
 
 
@@ -365,25 +365,60 @@ def test_normalize_api_local_activa_must_be_boolean_true(value):
     assert normalize_api_local({"activa": value})["activa"] is False
 
 
-def test_api_local_without_templates_gets_two_defaults_first_is_default():
-    api = normalize_api_local({})
-    assert [(t["nombre"], t["texto"]) for t in api["plantillas"]] == [
-        ("Robot con cliente", "🤖 [{cliente}] "),
-        ("Robot", "🤖 "),
-    ]
-    assert all(t["id"] for t in api["plantillas"])
-    assert api["plantilla_defecto"] == api["plantillas"][0]["id"]
+def test_builtin_templates_always_present_and_first():
+    custom = {"id": "a", "nombre": "Mine", "texto": "m "}
+    for raw in ({}, {"plantillas": [custom]}, {"plantillas": 5}, {"plantillas": []}):
+        merged = all_templates(normalize_api_local(raw))
+        assert [t["id"] for t in merged[:2]] == ["client-bot", "bot"]
+        assert merged[0] == {"id": "client-bot", "nombre": "ClientBot", "texto": "🤖 [{cliente}] "}
+        assert merged[1] == {"id": "bot", "nombre": "Bot", "texto": "🤖 "}
+    assert all_templates(normalize_api_local({"plantillas": [custom]}))[2:] == [custom]
+    assert normalize_api_local({"plantillas": 5})["plantillas"] == []
+    # Fresh copies: mutating the merged list never alters the constants.
+    all_templates({})[0]["texto"] = "x"
+    assert BUILTIN_TEMPLATES[0]["texto"] == "🤖 [{cliente}] "
 
 
-def test_default_templates_have_fixed_ids():
-    api = normalize_api_local(None)
-    assert [t["id"] for t in api["plantillas"]] == ["robot-cliente", "robot"]
-    assert api["plantilla_defecto"] == "robot-cliente"
-    # Fresh list each time: editing one config's templates never leaks into another.
-    assert normalize_api_local(None)["plantillas"] is not api["plantillas"]
+def test_missing_default_is_client_bot():
+    assert normalize_api_local({})["plantilla_defecto"] == "client-bot"
+    assert normalize_api_local(None)["plantilla_defecto"] == "client-bot"
+    assert normalize_api_local({"plantilla_defecto": None})["plantilla_defecto"] is None
 
 
-def test_empty_template_list_stays_empty():
+@pytest.mark.parametrize("old, new", [("robot-cliente", "client-bot"), ("robot", "bot")])
+def test_old_default_ids_are_mapped(old, new):
+    assert normalize_api_local({"plantilla_defecto": old})["plantilla_defecto"] == new
+
+
+def test_stored_entries_with_builtin_or_old_ids_are_dropped():
+    api = normalize_api_local(
+        {
+            "plantillas": [
+                {"id": "bot", "nombre": "Hacked", "texto": "x"},
+                {"id": "client-bot", "nombre": "Hacked", "texto": "x"},
+                {"id": "robot", "nombre": "Old", "texto": "x"},
+                {"id": "robot-cliente", "nombre": "Old", "texto": "x"},
+                {"id": "mine", "nombre": "Mine", "texto": "m"},
+            ],
+        }
+    )
+    assert api["plantillas"] == [{"id": "mine", "nombre": "Mine", "texto": "m"}]
+
+
+def test_builtin_templates_cannot_be_edited_or_removed():
+    config = default_config()
+    for template_id in ("client-bot", "bot"):
+        assert is_builtin_template(template_id)
+        with pytest.raises(ValueError):
+            update_template(config, template_id, "x", "y")
+        with pytest.raises(ValueError):
+            remove_template(config, template_id)
+    assert not is_builtin_template("other")
+    assert find_template(config, "bot")["nombre"] == "Bot"
+    assert config["api_local"]["plantilla_defecto"] == "client-bot"
+
+
+def test_empty_custom_list_stays_empty():
     api = normalize_api_local({"plantillas": [], "plantilla_defecto": "x"})
     assert api["plantillas"] == []
     assert api["plantilla_defecto"] is None
@@ -421,11 +456,12 @@ def test_dangling_default_becomes_none():
 
 def test_remove_default_template_clears_default():
     config = default_config()
-    default_id = config["api_local"]["plantilla_defecto"]
-    remove_template(config, default_id)
-    assert find_template(config, default_id) is None
+    template = add_template(config, "Mine", "m ")
+    set_default_template(config, template["id"])
+    remove_template(config, template["id"])
+    assert find_template(config, template["id"]) is None
     assert config["api_local"]["plantilla_defecto"] is None
-    assert len(config["api_local"]["plantillas"]) == 1
+    assert config["api_local"]["plantillas"] == []
 
 
 def test_add_update_remove_template():
@@ -467,7 +503,7 @@ def test_add_update_remove_template():
 def test_parse_config_hand_edited_templates_never_crash(api_local):
     text = yaml.safe_dump({"api_local": api_local})
     section = parse_config(text)["api_local"]
-    ids = [t["id"] for t in section["plantillas"]]
+    ids = [t["id"] for t in all_templates(section)]
     assert all(isinstance(i, str) and i for i in ids)
     assert len(ids) == len(set(ids))
     default = section["plantilla_defecto"]

@@ -827,7 +827,7 @@ class Application:
             api = pending.api_settings
             pending.dialog = ApprovalDialog(
                 pending.request,
-                api.get("plantillas", []),
+                config_module.all_templates(api),
                 api.get("plantilla_defecto"),
                 api.get("ttl_horas"),
                 api.get("max_mensajes_lectura"),

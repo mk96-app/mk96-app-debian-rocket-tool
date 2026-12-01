@@ -576,11 +576,8 @@ def test_unexpected_error_500_without_leaking_secrets(caplog):
 # -- client-requested session options --------------------------------------------------
 
 TEMPLATE_SETTINGS = {
-    "plantillas": [
-        {"id": "robot-cliente", "nombre": "Robot con cliente", "texto": "🤖 [{cliente}] "},
-        {"id": "robot", "nombre": "Robot", "texto": "🤖 "},
-    ],
-    "plantilla_defecto": "robot-cliente",
+    "plantillas": [{"id": "mine", "nombre": "Mine", "texto": "m "}],
+    "plantilla_defecto": "client-bot",
 }
 NOTHING_REQUESTED = SessionRequestOptions(None, None, None, None, False)
 
@@ -601,7 +598,8 @@ NOTHING_REQUESTED = SessionRequestOptions(None, None, None, None, False)
             SessionRequestOptions(None, None, frozenset({"READ", "POST"}), None, False),
         ),
         ({"permissions": []}, SessionRequestOptions(None, None, frozenset(), None, False)),
-        ({"prefixTemplateId": "robot"}, SessionRequestOptions(None, None, None, "robot", True)),
+        ({"prefixTemplateId": "bot"}, SessionRequestOptions(None, None, None, "bot", True)),
+        ({"prefixTemplateId": "mine"}, SessionRequestOptions(None, None, None, "mine", True)),
         ({"prefixTemplateId": None}, SessionRequestOptions(None, None, None, None, True)),
     ],
 )
@@ -650,7 +648,22 @@ def test_parse_requested_options_reports_every_invalid_field():
 
 def test_parse_requested_options_without_templates_in_settings():
     assert parse_requested_options({"prefixTemplateId": None}, {}).template_requested
-    env = Env()  # its settings have no `plantillas` key
+    env = Env()  # its settings have no `plantillas` key: only built-ins exist
+    response = env.call("POST", "/v1/sessions", {"clientName": "x", "prefixTemplateId": "nope"})
+    _assert_problem(response, 400)
+    assert response.body["errors"][0]["field"] == "prefixTemplateId"
+
+
+def test_request_builtin_template_id_accepted():
+    env = Env()  # no custom templates at all
+    for template_id in ("bot", "client-bot"):
+        body = {"clientName": "x", "prefixTemplateId": template_id}
+        assert env.call("POST", "/v1/sessions", body).status == 201
+
+
+def test_request_old_template_id_rejected():
+    env = Env()
+    env.settings.update(TEMPLATE_SETTINGS)
     response = env.call("POST", "/v1/sessions", {"clientName": "x", "prefixTemplateId": "robot"})
     _assert_problem(response, 400)
     assert response.body["errors"][0]["field"] == "prefixTemplateId"
@@ -664,11 +677,11 @@ def test_login_passes_requested_options_to_approval():
         "ttlHours": 1,
         "pageSizeMax": 100,
         "permissions": ["READ"],
-        "prefixTemplateId": "robot",
+        "prefixTemplateId": "bot",
     }
     assert env.call("POST", "/v1/sessions", body).status == 201
     assert env.approval_calls[0].requested == SessionRequestOptions(
-        1, 100, frozenset({"READ"}), "robot", True
+        1, 100, frozenset({"READ"}), "bot", True
     )
 
 
@@ -692,18 +705,31 @@ def test_prefix_templates_endpoint_needs_no_token():
     assert response.headers["content-type"] == "application/json"
     assert response.body == {
         "items": [
-            {"id": "robot-cliente", "name": "Robot con cliente", "text": "🤖 [{cliente}] "},
-            {"id": "robot", "name": "Robot", "text": "🤖 "},
+            {"id": "client-bot", "name": "ClientBot", "text": "🤖 [{cliente}] ", "builtIn": True},
+            {"id": "bot", "name": "Bot", "text": "🤖 ", "builtIn": True},
+            {"id": "mine", "name": "Mine", "text": "m ", "builtIn": False},
         ],
-        "defaultId": "robot-cliente",
+        "defaultId": "client-bot",
     }
 
 
-def test_prefix_templates_endpoint_empty_list_and_no_default():
+def test_prefix_templates_endpoint_marks_builtins():
+    env = Env()
+    env.settings.update(TEMPLATE_SETTINGS)
+    items = env.call("GET", "/v1/prefix-templates").body["items"]
+    assert [(i["id"], i["builtIn"]) for i in items] == [
+        ("client-bot", True),
+        ("bot", True),
+        ("mine", False),
+    ]
+
+
+def test_prefix_templates_endpoint_no_custom_and_no_default():
     env = Env()
     env.settings.update({"plantillas": [], "plantilla_defecto": None})
     body = env.call("GET", "/v1/prefix-templates").body
-    assert body == {"items": [], "defaultId": None}
+    assert [i["id"] for i in body["items"]] == ["client-bot", "bot"]
+    assert body["defaultId"] is None
 
 
 def test_prefix_templates_endpoint_wrong_method_405():
