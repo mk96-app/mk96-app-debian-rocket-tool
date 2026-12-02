@@ -23,14 +23,15 @@ def test_whole_history_ignores_the_dates():
     assert text == "todo el historial"
 
 
-def test_range_is_shown_in_local_time():
-    text = describe_clean_range("2026-12-05T08:30:00Z", "2026-12-05T11:00:00Z", False, NOW)
-    assert text == "del 05/12/2026 09:30 al 05/12/2026 12:00"
-
-
-def test_range_on_other_days_keeps_both_dates():
-    text = describe_clean_range("2026-12-01T22:30:00.000Z", "2026-12-04T10:00:00Z", False, NOW)
-    assert text == "del 01/12/2026 23:30 al 04/12/2026 11:00"
+@pytest.mark.parametrize(
+    "oldest, latest, expected",
+    [
+        ("2026-12-05T08:30:00Z", "2026-12-05T11:00:00Z", "del 05/12/2026 09:30 al 05/12/2026 12:00"),
+        ("2026-12-01T22:30:00.000Z", "2026-12-04T10:00:00Z", "del 01/12/2026 23:30 al 04/12/2026 11:00"),
+    ],
+)
+def test_range_is_shown_in_local_time(oldest, latest, expected):
+    assert describe_clean_range(oldest, latest, False, NOW) == expected
 
 
 def test_pinned_kept_or_deleted():

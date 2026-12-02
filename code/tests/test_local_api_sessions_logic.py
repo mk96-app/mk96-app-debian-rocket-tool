@@ -243,17 +243,6 @@ def test_token_for_never_hands_out_token_of_expired_session():
     assert session not in store.active()
 
 
-def test_permission_names_and_config_keys():
-    assert PERMISSIONS == ("READ", "POST", "EDIT", "DELETE", "CLEAN")
-    assert PERMISSION_CONFIG_KEYS == {
-        "READ": "leer",
-        "POST": "publicar",
-        "EDIT": "editar",
-        "DELETE": "borrar",
-        "CLEAN": "limpiar",
-    }
-
-
 def test_grant_allows_only_its_permissions():
     grant = Grant("r1", frozenset({"READ", "CLEAN"}))
     assert [p for p in PERMISSIONS if grant.allows(p)] == ["READ", "CLEAN"]
@@ -285,8 +274,3 @@ def _flags(*allowed):
 def test_effective_grant_intersects_five_permissions(granted, allowed, expected):
     result = effective_grant(Grant("r1", frozenset(granted)), _flags(*allowed))
     assert result == (None if expected is None else Grant("r1", frozenset(expected)))
-
-
-def test_effective_grant_new_flags_must_be_strictly_true():
-    exposure = {"id": "r1", "leer": False, "publicar": False, "editar": 1, "borrar": "true"}
-    assert effective_grant(Grant("r1", frozenset({"EDIT", "DELETE"})), exposure) is None

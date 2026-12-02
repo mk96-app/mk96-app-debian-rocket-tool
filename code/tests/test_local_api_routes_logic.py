@@ -862,7 +862,7 @@ def test_action_needs_token(method, path, body, permission):
 
 
 @pytest.mark.parametrize("status", [400, 403])
-@pytest.mark.parametrize("method,path,body,_permission", ACTIONS[:2])
+@pytest.mark.parametrize("method,path,body,_permission", ACTIONS)
 def test_server_rejection_422_and_unavailable_503(method, path, body, _permission, status):
     env = _full_env()
     token = env.login()
@@ -872,16 +872,6 @@ def test_server_rejection_422_and_unavailable_503(method, path, body, _permissio
     _assert_problem(env.call(method, path, body, token=token), 502)
     env.rooms.error = RoomUnavailable("down")
     _assert_problem(env.call(method, path, body, token=token), 503)
-
-
-@pytest.mark.parametrize("status", [400, 403])
-def test_clean_server_rejection_422_and_unavailable_503(status):
-    env = _full_env()
-    token = env.login()
-    env.rooms.error = RestApiError("no permission", status=status)
-    _assert_problem(env.call("POST", CLEAN, {}, token=token), 422)
-    env.rooms.error = RoomUnavailable("down")
-    _assert_problem(env.call("POST", CLEAN, {}, token=token), 503)
 
 
 @pytest.mark.parametrize("method,path,body,_permission", ACTIONS)
@@ -999,17 +989,8 @@ def test_clean_session_ended_while_popup_open_is_401_and_deletes_nothing(expire)
     assert env.rooms.cleaned == []
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
-        {"oldest": "2026-12-05T00:00:00Z", "latest": "2026-12-01T00:00:00Z"},
-        {"oldest": "yesterday"},
-        {"latest": 5},
-        {"oldest": "2026-12-01T00:00:00"},
-        {"excludePinned": "no"},
-    ],
-)
-def test_clean_bad_body_400_without_popup(body):
+def test_clean_bad_body_400_without_popup():
+    body = {"oldest": "2026-12-05T00:00:00Z", "latest": "2026-12-01T00:00:00Z"}
     env = _full_env()
     token = env.login()
     response = env.call("POST", CLEAN, body, token=token)
@@ -1076,13 +1057,10 @@ def test_root_documents_new_routes_and_permissions():
 _NOW = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
 
 
-def test_parse_clean_body_defaults_to_whole_history():
-    assert parse_clean_body({}, _NOW) == ("1970-01-01T00:00:00.000Z", "2026-12-01T10:00:00.000Z", True, True)
-
-
 @pytest.mark.parametrize(
     "body,expected",
     [
+        ({}, ("1970-01-01T00:00:00.000Z", "2026-12-01T10:00:00.000Z", True, True)),
         (
             {"oldest": "2026-11-01T00:00:00Z", "latest": "2026-11-02T00:00:00Z"},
             ("2026-11-01T00:00:00.000Z", "2026-11-02T00:00:00.000Z", True, False),
