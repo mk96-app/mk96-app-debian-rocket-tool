@@ -1,7 +1,8 @@
 """HTTP routes of the local API. Pure logic: maps a parsed request to a response.
 
 The socket server builds an `ApiRequest` and sends back the `ApiResponse`; Rocket.Chat
-access and the approval popup are injected, so nothing here touches sockets or GTK.
+access, the approval popup and what the Rocket.Chat user may do in each room are
+injected, so nothing here touches sockets, GTK or the network by itself.
 Tokens, the Authorization header and message bodies are never logged.
 """
 
@@ -41,9 +42,9 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     Session,
     SessionOptions,
     SessionStore,
+    available_permissions,
     describe_program,
     effective_grant,
-    exposure_permissions,
     render_prefix,
     sanitize_client_name,
     utc_now,
@@ -236,6 +237,10 @@ class CleanRequest:
 
 # Returns "CONFIRMED", "DENIED" or "TIMEOUT"; blocks until the owner decides.
 CleanConfirmFn = Callable[[CleanRequest], str]
+
+# Permissions the Rocket.Chat user has on an exposure's room (see rc_capabilities). Called
+# on request threads: it must only read an in-memory snapshot (no network, no GTK).
+CapabilitiesFn = Callable[[dict], frozenset[str]]
 
 
 class _Problem(Exception):
@@ -452,10 +457,6 @@ def parse_clean_body(body: dict, now: datetime) -> tuple[str, str, bool, bool]:
     return oldest_iso, latest_iso, exclude_pinned, whole_history
 
 
-def _has_effective_grant(grants: dict[str, Grant], exposures: list[dict]) -> bool:
-    return any(effective_grant(grants.get(e["id"]), e) is not None for e in exposures)
-
-
 def _permissions(grant: Grant) -> list[str]:
     """The grant's permissions in PERMISSIONS order (stable JSON)."""
     return [p for p in PERMISSIONS if grant.allows(p)]
@@ -472,6 +473,7 @@ class LocalApiRoutes:
         request_approval: ApprovalFn,
         socket_path: str,
         confirm_clean: CleanConfirmFn,
+        capabilities_for: CapabilitiesFn,
     ) -> None:
         self._sessions = sessions
         self._login_guard = login_guard
@@ -481,6 +483,7 @@ class LocalApiRoutes:
         self._request_approval = request_approval
         self._socket_path = socket_path
         self._confirm_clean = confirm_clean
+        self._capabilities_for = capabilities_for
         self._clean_pending = threading.Lock()  # held while a clean awaits the owner
         # Handlers take (request, room_id) and, on message routes, also the message id.
         self._handlers: dict[tuple[str, str], Callable[..., ApiResponse]] = {
@@ -548,10 +551,19 @@ class LocalApiRoutes:
             )
         return session
 
+    def _effective_grant(self, grant: Grant | None, exposure: dict | None) -> Grant | None:
+        """The grant clipped to the config flags and the Rocket.Chat user's capabilities."""
+        if exposure is None:
+            return None
+        return effective_grant(grant, exposure, self._capabilities_for(exposure))
+
+    def _available(self, exposure: dict) -> frozenset[str]:
+        return available_permissions(exposure, self._capabilities_for(exposure))
+
     def _room_items(self, session: Session) -> list[dict]:
         items = []
         for exposure in self._get_settings()["salas"]:
-            grant = effective_grant(session.grants.get(exposure["id"]), exposure)
+            grant = self._effective_grant(session.grants.get(exposure["id"]), exposure)
             if grant is None:
                 continue
             items.append(
@@ -569,7 +581,7 @@ class LocalApiRoutes:
         """The exposure, or 404 when not granted (no probing) / 403 when lacking permission."""
         settings = self._get_settings()
         exposure = next((e for e in settings["salas"] if e["id"] == room_id), None)
-        grant = effective_grant(session.grants.get(room_id), exposure)
+        grant = self._effective_grant(session.grants.get(room_id), exposure)
         if grant is None:
             raise _Problem(404, "Room not found.")
         if not grant.allows(permission):
@@ -626,7 +638,9 @@ class LocalApiRoutes:
                     "permissions": (
                         "Optional. Subset of "
                         f"{json.dumps(list(PERMISSIONS))}, requested for every exposed "
-                        "room (never more than each room allows); [] requests none."
+                        "room (never more than each room allows); [] requests none. A "
+                        "permission the owner's Rocket.Chat user lacks in a room is never "
+                        "granted there and answers 403 (CLEAN usually needs an admin)."
                     ),
                     "prefixTemplateId": (
                         "Optional. Id from GET /v1/prefix-templates, or null for no prefix."
@@ -712,7 +726,7 @@ class LocalApiRoutes:
             message = "clientName must be 1-32 letters, digits, spaces, '.', '-' or '_'."
             raise _Problem(400, message, errors=[{"field": "clientName", "message": message}])
         requested = parse_requested_options(data, settings)
-        exposures = [dict(e) for e in settings["salas"] if exposure_permissions(e)]
+        exposures = [dict(e) for e in settings["salas"] if self._available(e)]
         if not exposures:
             raise _Problem(403, "No rooms are exposed to the local API.", code=CODE_NO_ROOMS)
         state, retry_after = self._login_guard.try_begin()
@@ -741,7 +755,9 @@ class LocalApiRoutes:
                 raise ValueError(f"unknown approval decision {decision!r}")
             if decision == DECISION_ALLOWED and not isinstance(options, SessionOptions):
                 raise ValueError("an approval must carry the session options")
-            approved = decision == DECISION_ALLOWED and _has_effective_grant(grants, exposures)
+            approved = decision == DECISION_ALLOWED and any(
+                self._effective_grant(grants.get(e["id"]), e) is not None for e in exposures
+            )
         finally:
             self._login_guard.finish(approved)
         if not approved:
@@ -925,8 +941,9 @@ class LocalApiRoutes:
                 raise _Problem(403, "The owner did not confirm the clean.", code=decision)
             if decision != CLEAN_CONFIRMED:
                 raise ValueError(f"unknown clean decision {decision!r}")
-            # The session may have been revoked or expired, and the owner may have changed
-            # the room's flags, while the popup was open.
+            # The session may have been revoked or expired, the owner may have changed the
+            # room's flags, or a refresh may have taken CLEAN from the Rocket.Chat user,
+            # while the popup was open.
             fresh = self._authenticate(request)
             if fresh.session_id != session.session_id:
                 raise _Problem(

@@ -1,6 +1,8 @@
 import pytest
 
 from mk96_app_debian_rocket_tool.api_approval_dialog import (
+    MISSING_CAPABILITY_TOOLTIP,
+    check_state,
     grants_from_selection,
     initial_selection,
     options_from_selection,
@@ -8,7 +10,7 @@ from mk96_app_debian_rocket_tool.api_approval_dialog import (
 )
 from mk96_app_debian_rocket_tool.config import NO_EXPIRY
 from mk96_app_debian_rocket_tool.local_api_routes import SessionRequestOptions
-from mk96_app_debian_rocket_tool.local_api_sessions import Grant
+from mk96_app_debian_rocket_tool.local_api_sessions import PERMISSIONS, Grant
 
 
 def _exposure(
@@ -38,6 +40,14 @@ READ_POST = READ | POST
 NONE = frozenset()
 
 
+def everything(_exposure):
+    return frozenset(PERMISSIONS)
+
+
+def read_post_only(_exposure):
+    return READ_POST
+
+
 @pytest.mark.parametrize(
     "leer, publicar, selected, expected",
     [
@@ -48,7 +58,7 @@ NONE = frozenset()
     ],
 )
 def test_selection_clipped_to_config(leer, publicar, selected, expected):
-    grants = grants_from_selection([_exposure("a", leer, publicar)], {"a": selected})
+    grants = grants_from_selection([_exposure("a", leer, publicar)], {"a": selected}, everything)
     assert grants == {"a": expected}
 
 
@@ -61,17 +71,18 @@ def test_selection_clipped_to_config(leer, publicar, selected, expected):
     ],
 )
 def test_rooms_with_nothing_selected_are_dropped(leer, publicar, selected):
-    assert grants_from_selection([_exposure("a", leer, publicar)], {"a": selected}) == {}
+    exposures = [_exposure("a", leer, publicar)]
+    assert grants_from_selection(exposures, {"a": selected}, everything) == {}
 
 
 def test_selection_missing_room_is_dropped():
-    assert grants_from_selection([_exposure("a", True, True)], {}) == {}
+    assert grants_from_selection([_exposure("a", True, True)], {}, everything) == {}
 
 
 def test_selection_of_new_permissions_clipped_to_config():
     exposure = _exposure("a", False, False, editar=True, borrar=False, limpiar=True)
     selection = {"a": frozenset({"READ", "EDIT", "DELETE", "CLEAN"})}
-    assert grants_from_selection([exposure], selection) == {
+    assert grants_from_selection([exposure], selection, everything) == {
         "a": Grant("a", frozenset({"EDIT", "CLEAN"}))
     }
 
@@ -123,8 +134,8 @@ NOTHING = SessionRequestOptions(None, None, None, None, False)
 NOTHING_FLAGGED = {"template": False, "ttl_hours": False, "max_read": False, "permissions": False}
 
 
-def _initial(exposures, requested):
-    return initial_selection(exposures, requested, DEFAULTS, TEMPLATE_IDS)
+def _initial(exposures, requested, capabilities_for=everything):
+    return initial_selection(exposures, requested, DEFAULTS, TEMPLATE_IDS, capabilities_for)
 
 
 def test_initial_selection_without_request_uses_owner_defaults_and_allowed_ticks():
@@ -203,3 +214,30 @@ def test_grid_shows_the_five_permissions_in_order():
         ("DELETE", "Borrar"),
         ("CLEAN", "Limpiar"),
     )
+
+
+# -- permissions limited to what the Rocket.Chat user can do ----------------------------
+
+
+def test_selection_clipped_to_rocket_user_capabilities():
+    exposure = _exposure("a", True, True, editar=True, borrar=True, limpiar=True)
+    selection = {"a": frozenset(PERMISSIONS)}
+    assert grants_from_selection([exposure], selection, read_post_only) == {
+        "a": Grant("a", READ_POST)
+    }
+    assert grants_from_selection([exposure], {"a": frozenset({"CLEAN"})}, read_post_only) == {}
+
+
+def test_initial_selection_never_ticks_what_the_rocket_user_lacks():
+    exposure = _exposure("a", True, True, editar=True, borrar=True, limpiar=True)
+    assert _initial([exposure], NOTHING, read_post_only)["checks"] == {"a": READ_POST}
+    requested = SessionRequestOptions(None, None, frozenset({"POST", "CLEAN"}), None, False)
+    assert _initial([exposure], requested, read_post_only)["checks"] == {"a": POST}
+
+
+def test_check_state_missing_capability_is_unticked_insensitive_with_tooltip():
+    assert MISSING_CAPABILITY_TOOLTIP == "Tu usuario de Rocket.Chat no tiene este permiso"
+    assert check_state("EDIT", True, True, READ_POST) == (False, False, MISSING_CAPABILITY_TOOLTIP)
+    assert check_state("EDIT", True, True, frozenset(PERMISSIONS)) == (True, True, None)
+    # Forbidden by the config only: insensitive, no capability tooltip.
+    assert check_state("POST", False, False, READ_POST) == (False, False, None)

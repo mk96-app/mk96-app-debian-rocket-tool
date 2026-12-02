@@ -61,7 +61,7 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     PostRateLimiter,
     SessionOptions,
     SessionStore,
-    exposure_permissions,
+    available_permissions,
     utc_now,
 )
 from mk96_app_debian_rocket_tool.local_api_window import describe_session, describe_session_short
@@ -74,6 +74,11 @@ from mk96_app_debian_rocket_tool.quiet_hours import (
     is_quiet,
     quiet_status_text,
     silence_until,
+)
+from mk96_app_debian_rocket_tool.rc_capabilities import (
+    ServerSnapshot,
+    exposure_capabilities,
+    fetch_server_snapshot,
 )
 from mk96_app_debian_rocket_tool.rest_client import (
     PRESENCE_STATUSES,
@@ -104,6 +109,8 @@ API_STATUS_NO_RUNTIME_DIR = "No se puede iniciar: falta XDG_RUNTIME_DIR."
 API_STATUS_NOT_RUNNING = "La API local no está en marcha."
 API_STATUS_IN_USE = "No se puede iniciar: otra instancia de la aplicación ya usa el socket."
 API_STATUS_SOCKET_ERROR = "No se puede iniciar el socket: {}"
+# How often what the Rocket.Chat user may do (roles, permissions, settings) is re-read.
+CAPABILITIES_REFRESH_S = 15 * 60
 
 
 def _get_clipboard() -> Gtk.Clipboard:
@@ -271,6 +278,12 @@ class Application:
         self._pending_clean: PendingClean | None = None  # clean popup on screen
         # Bumped on every stop, so approvals queued by a stopped run are refused.
         self._api_generation = 0
+        # What the Rocket.Chat user may do, per server. Request threads only read it:
+        # the main thread never mutates the dict, it assigns a new one (see
+        # _refresh_capabilities), so a reader always sees one complete snapshot.
+        self._rc_snapshots: dict[str, ServerSnapshot] = {}
+        self._rc_fetching: set[str] = set()  # main thread only: fetches in flight
+        GLib.timeout_add_seconds(CAPABILITIES_REFRESH_S, self._on_capabilities_timer)
 
         self._tray = Tray(
             self._open_settings,
@@ -388,6 +401,8 @@ class Application:
             connection["username"] if connected else connection["error"],
         )
         self._update_tray_connection()
+        if connected:
+            self._refresh_capabilities(servidor_id)
         if not connected:
             notify_error(
                 f"Sin conexión con {self._server_name(servidor_id)}",
@@ -456,6 +471,63 @@ class Application:
                 self._settings_window.set_known_rooms(servidor_id, rooms)
 
         run_in_thread(connection["rest_client"].list_rooms, done)
+
+    # -- What the Rocket.Chat user may do (local API permissions) ----------------------
+
+    def _capabilities_for(self, exposure: dict) -> frozenset[str]:
+        """`CapabilitiesFn` of the local API. Any thread (request threads included): it
+        only reads the current snapshot, never the network, GTK or the config."""
+        snapshot = self._rc_snapshots.get(exposure["servidor_id"])
+        return exposure_capabilities(snapshot, exposure["room_id"])
+
+    def _refresh_capabilities(self, servidor_id: str) -> None:
+        """Main thread: re-reads the server's roles, permissions and subscriptions on a
+        worker thread. Skipped while a fetch for that server is in flight. A failure keeps
+        the last snapshot (or none: then READ and POST only)."""
+        connection = self._connections.get(servidor_id)
+        if connection is None or servidor_id in self._rc_fetching:
+            return
+        self._rc_fetching.add(servidor_id)
+        client = connection["rest_client"]
+
+        def done(snapshot: ServerSnapshot | None, error: Exception | None) -> None:
+            # Main thread (run_in_thread delivers through GLib.idle_add).
+            self._rc_fetching.discard(servidor_id)
+            if error is not None:
+                # Type only: the message may carry the server URL or response text.
+                log.warning(
+                    "Rocket.Chat permissions of server %s not refreshed (%s); keeping the "
+                    "last known",
+                    servidor_id,
+                    type(error).__name__,
+                )
+                return
+            if self._rc_snapshots.get(servidor_id) == snapshot:
+                return
+            self._rc_snapshots = {**self._rc_snapshots, servidor_id: snapshot}
+            log.info("Rocket.Chat permissions of server %s updated", servidor_id)
+            self._on_capabilities_changed()
+
+        run_in_thread(lambda: fetch_server_snapshot(client), done)
+
+    def _refresh_all_capabilities(self) -> None:
+        for servidor_id, connection in self._connections.items():
+            if connection["connected"]:
+                self._refresh_capabilities(servidor_id)
+
+    def _on_capabilities_timer(self) -> bool:
+        self._refresh_all_capabilities()
+        return GLib.SOURCE_CONTINUE
+
+    def _on_capabilities_changed(self) -> None:
+        """Main thread: redraws every rooms grid on screen with the new snapshot."""
+        if self._settings_window is not None:
+            self._settings_window.refresh_api_capabilities()
+        if self._new_session_dialog is not None:
+            self._new_session_dialog.refresh_capabilities()
+        pending = self._pending_approval
+        if pending is not None and pending.dialog is not None and not pending.dialog_done:
+            pending.dialog.refresh_capabilities()
 
     # -- Eventos de Rocket.Chat ------------------------------------------------------
 
@@ -663,6 +735,8 @@ class Application:
                 "on_new_session": self._open_new_session_dialog,
                 "on_copy_token": self._copy_session_token,
                 "on_renew": self._renew_api_session,
+                "capabilities_for": self._capabilities_for,
+                "on_opened": self._refresh_all_capabilities,
             }
             self._settings_window = SettingsWindow(
                 self._config,
@@ -788,6 +862,7 @@ class Application:
             lambda request: self._request_approval(request, generation),
             path,
             confirm_clean=lambda request: self._confirm_clean(request, generation),
+            capabilities_for=self._capabilities_for,
         )
         server = LocalApiServer(path, lambda request: self._handle_api_request(routes, request))
         try:
@@ -925,7 +1000,9 @@ class Application:
             self._new_session_dialog.present()
             return
         api = self._api_settings()
-        exposures = [e for e in api["salas"] if exposure_permissions(e)]
+        exposures = [
+            e for e in api["salas"] if available_permissions(e, self._capabilities_for(e))
+        ]
         if not exposures:
             notify_error("No se puede crear la sesión", "No hay salas expuestas en la API local.")
             return
@@ -937,6 +1014,7 @@ class Application:
             api.get("ttl_horas"),
             api.get("max_mensajes_lectura"),
             self._create_callback_for(self._api_generation),
+            self._capabilities_for,
         )
         dialog.connect("destroy", self._on_new_session_dialog_closed)
         self._new_session_dialog = dialog
@@ -1002,6 +1080,7 @@ class Application:
                 api.get("ttl_horas"),
                 api.get("max_mensajes_lectura"),
                 on_done,
+                capabilities_for=self._capabilities_for,
             )
         except Exception:  # noqa: BLE001 - idle callback: nobody else would see it
             log.exception("Local API approval dialog could not be opened; denying the login")

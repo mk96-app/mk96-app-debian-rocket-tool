@@ -9,7 +9,10 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
 )
 from mk96_app_debian_rocket_tool.rc_capabilities import (
     ServerAccess,
+    ServerSnapshot,
+    exposure_capabilities,
     fetch_server_access,
+    fetch_server_snapshot,
     room_access_from_subscriptions,
     room_capabilities,
 )
@@ -120,3 +123,25 @@ def test_fetch_server_access_non_bool_setting_is_none():
             return {"Message_AllowEditing": "true"}
 
     assert fetch_server_access(Odd()).allow_editing is None
+
+
+def test_exposure_capabilities_without_snapshot_is_read_and_post():
+    assert exposure_capabilities(None, "a") == {PERMISSION_READ, PERMISSION_POST}
+
+
+def test_exposure_capabilities_uses_room_roles_and_read_only_flag():
+    access = _access({"clean-channel-history": ["owner"]}, roles=["employee"])
+    snapshot = ServerSnapshot(access, {"a": (frozenset({"owner"}), True)})
+    assert exposure_capabilities(snapshot, "a") == {PERMISSION_READ, PERMISSION_CLEAN}
+    # A room missing from the subscriptions: no room roles, not read-only.
+    assert exposure_capabilities(snapshot, "gone") == {PERMISSION_READ, PERMISSION_POST}
+
+
+def test_fetch_server_snapshot_reads_access_and_subscriptions():
+    class WithSubscriptions(FakeClient):
+        def list_subscriptions(self):
+            return [{"rid": "a", "roles": ["owner"], "ro": True}]
+
+    snapshot = fetch_server_snapshot(WithSubscriptions())
+    assert snapshot.access == fetch_server_access(FakeClient())
+    assert snapshot.rooms == {"a": (frozenset({"owner"}), True)}

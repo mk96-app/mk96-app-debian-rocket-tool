@@ -18,6 +18,7 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
 )
 
 START = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+ALL = frozenset(PERMISSIONS)  # a Rocket.Chat user who can do everything
 
 
 class FakeClock:
@@ -109,10 +110,18 @@ def test_revoke_and_revoke_all():
 def test_effective_grant_is_intersection_with_config():
     grant = Grant("r1", frozenset({"READ", "POST"}))
     exposure = {"id": "r1", "leer": True, "publicar": False}
-    assert effective_grant(grant, exposure) == Grant("r1", frozenset({"READ"}))
-    assert effective_grant(grant, None) is None
-    assert effective_grant(None, exposure) is None
-    assert effective_grant(grant, {"id": "r1", "leer": False, "publicar": False}) is None
+    assert effective_grant(grant, exposure, ALL) == Grant("r1", frozenset({"READ"}))
+    assert effective_grant(grant, None, ALL) is None
+    assert effective_grant(None, exposure, ALL) is None
+    assert effective_grant(grant, {"id": "r1", "leer": False, "publicar": False}, ALL) is None
+
+
+def test_effective_grant_drops_permissions_the_rocket_user_lacks():
+    exposure = {"id": "r1", **{key: True for key in PERMISSION_CONFIG_KEYS.values()}}
+    read_post = frozenset({"READ", "POST"})
+    grant = Grant("r1", frozenset(PERMISSIONS))
+    assert effective_grant(grant, exposure, read_post) == Grant("r1", read_post)
+    assert effective_grant(Grant("r1", frozenset({"CLEAN"})), exposure, read_post) is None
 
 
 def test_login_guard_single_pending():
@@ -180,7 +189,7 @@ def test_sanitize_client_name(raw, expected):
 @pytest.mark.parametrize("value", ["false", 1, None])
 def test_effective_grant_non_boolean_exposure_values_deny(value):
     exposure = {key: value for key in PERMISSION_CONFIG_KEYS.values()}
-    assert effective_grant(Grant("r1", frozenset(PERMISSIONS)), exposure) is None
+    assert effective_grant(Grant("r1", frozenset(PERMISSIONS)), exposure, ALL) is None
 
 
 @pytest.mark.parametrize(
@@ -284,7 +293,7 @@ def _flags(*allowed):
     ],
 )
 def test_effective_grant_intersects_five_permissions(granted, allowed, expected):
-    result = effective_grant(Grant("r1", frozenset(granted)), _flags(*allowed))
+    result = effective_grant(Grant("r1", frozenset(granted)), _flags(*allowed), ALL)
     assert result == (None if expected is None else Grant("r1", frozenset(expected)))
 
 

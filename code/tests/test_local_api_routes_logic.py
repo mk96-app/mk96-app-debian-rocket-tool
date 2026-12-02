@@ -125,6 +125,9 @@ class Env:
         self.approval = approval or _allow()
         self.clean_calls: list[CleanRequest] = []
         self.confirm = confirm or (lambda _request: "CONFIRMED")
+        # What the Rocket.Chat user may do, by exposure id; by default everything.
+        self.capabilities: dict[str, frozenset[str]] = {}
+        self.capability_calls: list[str] = []
         self.routes = LocalApiRoutes(
             sessions=self.sessions,
             login_guard=self.login_guard,
@@ -134,7 +137,12 @@ class Env:
             request_approval=self._approve,
             socket_path=SOCKET,
             confirm_clean=self._confirm_clean,
+            capabilities_for=self._capabilities_for,
         )
+
+    def _capabilities_for(self, exposure):
+        self.capability_calls.append(exposure["id"])
+        return self.capabilities.get(exposure["id"], frozenset(PERMISSIONS))
 
     def _confirm_clean(self, request):
         self.clean_calls.append(request)
@@ -1015,6 +1023,19 @@ def test_clean_flag_removed_while_popup_open_deletes_nothing():
     assert env.rooms.cleaned == []
 
 
+def test_clean_capability_lost_while_popup_open_deletes_nothing():
+    env = _full_env()
+    token = env.login()
+
+    def confirm(_request):
+        env.capabilities["r1"] = frozenset({"READ", "POST"})  # refreshed snapshot
+        return "CONFIRMED"
+
+    env.confirm = confirm
+    _assert_problem(env.call("POST", CLEAN, {}, token=token), 403)
+    assert len(env.clean_calls) == 1 and env.rooms.cleaned == []
+
+
 @pytest.mark.parametrize("expire", [False, True], ids=["revoked", "expired"])
 def test_clean_session_ended_while_popup_open_is_401_and_deletes_nothing(expire):
     env = _full_env()
@@ -1149,3 +1170,69 @@ def test_parse_clean_body_invalid(body, fields):
         parse_clean_body(body, _NOW)
     assert caught.value.status == 400
     assert [e["field"] for e in caught.value.errors] == fields
+
+
+# --- permissions limited to what the Rocket.Chat user can do --------------------------
+
+READ_POST = frozenset({"READ", "POST"})
+
+
+@pytest.mark.parametrize("method,path,body,permission", ACTIONS)
+def test_action_403_when_rocket_user_lacks_it_even_if_config_allows(
+    method, path, body, permission
+):
+    env = _full_env()
+    token = env.login()
+    env.capabilities["r1"] = READ_POST  # e.g. the user lost edit-message mid-session
+    response = env.call(method, path, body, token=token)
+    _assert_problem(response, 403)
+    assert permission in response.body["detail"]
+    assert (env.rooms.edited, env.rooms.deleted, env.rooms.cleaned, env.clean_calls) == (
+        [], [], [], []
+    )
+    assert env.settings["salas"][0]["editar"] is True  # config flags untouched
+
+
+def test_post_403_in_read_only_room_without_post_readonly():
+    env = Env()
+    token = env.login()
+    env.capabilities["r1"] = frozenset({"READ"})
+    _assert_problem(env.call("POST", "/v1/rooms/r1/messages", {"text": "x"}, token=token), 403)
+    assert env.rooms.posted == []
+    assert env.call("GET", "/v1/rooms/r1/messages", token=token).status == 200
+
+
+def test_rooms_json_lists_only_permissions_the_rocket_user_has():
+    env = _full_env()
+    env.capabilities["r1"] = READ_POST
+    login = env.call("POST", "/v1/sessions", {"clientName": "x"})
+    assert login.body["rooms"][0]["permissions"] == ["READ", "POST"]
+    token = login.body["token"]
+    rooms = env.call("GET", "/v1/rooms", token=token).body["items"]
+    assert rooms[0]["permissions"] == ["READ", "POST"]
+    current = env.call("GET", "/v1/sessions/current", token=token).body["rooms"]
+    assert current[0]["permissions"] == ["READ", "POST"]
+    # Capability back after a refresh: the stored grant applies again.
+    env.capabilities["r1"] = FULL
+    rooms = env.call("GET", "/v1/rooms", token=token).body["items"]
+    assert rooms[0]["permissions"] == list(PERMISSIONS)
+
+
+def test_login_room_with_nothing_available_is_not_offered():
+    env = Env()
+    env.settings["salas"] = [
+        _exposure("r1", leer=False, publicar=False, limpiar=True),
+        _exposure("r2"),
+    ]
+    env.capabilities["r1"] = READ_POST  # Limpiar is the only flag and the user lacks it
+    env.login()
+    assert [e["id"] for e in env.approval_calls[0].exposures] == ["r2"]
+
+
+def test_login_approved_only_with_unavailable_permissions_is_denied():
+    grants = {"r1": Grant("r1", frozenset({"CLEAN"}))}
+    env = Env(approval=lambda *_: ("ALLOWED", grants, _options()))
+    env.settings["salas"] = [_exposure("r1", limpiar=True)]
+    env.capabilities["r1"] = READ_POST
+    _assert_problem(env.call("POST", "/v1/sessions", {"clientName": "x"}), 403, code="DENIED")
+    assert env.sessions.active() == []

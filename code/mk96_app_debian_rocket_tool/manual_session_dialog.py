@@ -2,8 +2,8 @@
 
 For handing a token to a tool yourself: pick the client name, rooms (Leer, Publicar, Editar, Borrar, Limpiar),
 prefix template, duration and read limit, press "Crear" and the dialog shows the token
-with a "Copiar" button. Creating the session is up to the `on_create` callback; the
-token is never logged.
+with a "Copiar" button. Permissions the owner's Rocket.Chat user lacks are disabled.
+Creating the session is up to the `on_create` callback; the token is never logged.
 """
 
 import logging
@@ -16,6 +16,7 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
 from mk96_app_debian_rocket_tool.api_approval_dialog import (
+    apply_capabilities,
     build_number_combo,
     build_prefix_combo,
     build_rooms_section,
@@ -28,6 +29,7 @@ from mk96_app_debian_rocket_tool.config import (
     API_TTL_HOURS_OPTIONS,
     describe_ttl,
 )
+from mk96_app_debian_rocket_tool.local_api_routes import CapabilitiesFn
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     Grant,
     SessionOptions,
@@ -39,10 +41,18 @@ logger = logging.getLogger(__name__)
 SAVE_NOTE = "Guárdalo: también podrás copiarlo desde la bandeja mientras la sesión exista."
 
 
-def can_create(client_name: str, selection: dict[str, frozenset[str]]) -> bool:
-    """True when the client name is valid and at least one permission is ticked in any
-    room (`selection`: {exposure id: ticked permissions})."""
-    return sanitize_client_name(client_name) is not None and any(selection.values())
+def can_create(
+    client_name: str,
+    exposures: list[dict],
+    selection: dict[str, frozenset[str]],
+    capabilities_for: CapabilitiesFn,
+) -> bool:
+    """True when the client name is valid and at least one ticked permission (`selection`:
+    {exposure id: ticked permissions}) is available in its room, i.e. allowed by the
+    config and by the Rocket.Chat user."""
+    if sanitize_client_name(client_name) is None:
+        return False
+    return bool(grants_from_selection(exposures, selection, capabilities_for))
 
 
 class NewSessionDialog(Gtk.Dialog):
@@ -55,14 +65,17 @@ class NewSessionDialog(Gtk.Dialog):
         default_ttl_hours: int,
         default_max_read: int,
         on_create: Callable[[str, dict[str, Grant], SessionOptions], str],
+        capabilities_for: CapabilitiesFn,
     ):
         """`on_create(client_name, grants, options)` creates the session and returns its
         token, which the dialog then shows. If it raises, the error is shown here (never
-        a token) and the dialog stays on the form. Not modal: it never blocks the app."""
+        a token) and the dialog stays on the form. Not modal: it never blocks the app.
+        `capabilities_for(exposure)` tells what the Rocket.Chat user can do in each room."""
         super().__init__(title="Crear sesión de API", transient_for=parent, modal=False)
         self._exposures = exposures
         self._templates = list(templates)
         self._on_create = on_create
+        self._capabilities_for = capabilities_for
         self.set_default_size(480, -1)
 
         box = self.get_content_area()
@@ -82,7 +95,7 @@ class NewSessionDialog(Gtk.Dialog):
         self._form.pack_start(name_row, False, False, 0)
 
         self._checks = build_rooms_section(
-            self._form, exposures, {e["id"]: frozenset() for e in exposures}
+            self._form, exposures, {e["id"]: frozenset() for e in exposures}, capabilities_for
         )
         for row_checks in self._checks.values():
             for check in row_checks.values():
@@ -141,13 +154,21 @@ class NewSessionDialog(Gtk.Dialog):
         self.show_all()
         self._name_entry.grab_focus()
 
+    def refresh_capabilities(self) -> None:
+        """Main thread: a new capabilities snapshot arrived."""
+        apply_capabilities(self._checks, self._exposures, self._capabilities_for)
+        self._on_input_changed()
+
     def _selection(self) -> dict[str, frozenset[str]]:
         return selection_from_checks(self._checks)
 
-    def _on_input_changed(self, *_args) -> None:
-        self._create_button.set_sensitive(
-            can_create(self._name_entry.get_text(), self._selection())
+    def _can_create(self) -> bool:
+        return can_create(
+            self._name_entry.get_text(), self._exposures, self._selection(), self._capabilities_for
         )
+
+    def _on_input_changed(self, *_args) -> None:
+        self._create_button.set_sensitive(self._can_create())
 
     def _on_response(self, _dialog, response_id: int) -> None:
         if response_id == Gtk.ResponseType.OK:
@@ -158,9 +179,9 @@ class NewSessionDialog(Gtk.Dialog):
     def _create(self) -> None:
         selection = self._selection()
         name = sanitize_client_name(self._name_entry.get_text())
-        if name is None or not can_create(name, selection):
+        if name is None or not self._can_create():
             return
-        grants = grants_from_selection(self._exposures, selection)
+        grants = grants_from_selection(self._exposures, selection, self._capabilities_for)
         options = selected_options(
             self._templates, self._prefix_combo, self._ttl_combo, self._read_combo
         )

@@ -70,6 +70,32 @@ def fetch_server_access(client) -> ServerAccess:
     )
 
 
+@dataclass(frozen=True)
+class ServerSnapshot:
+    """Everything needed to answer "what may the user do in room X" for one server.
+    Never mutated once built: a refresh builds a new one."""
+
+    access: ServerAccess
+    rooms: dict[str, tuple[frozenset[str], bool]]  # room id -> (room roles, read-only)
+
+
+def exposure_capabilities(snapshot: ServerSnapshot | None, room_id: str) -> frozenset[str]:
+    """Capabilities in one Rocket.Chat room. No snapshot yet -> READ and POST; a room
+    missing from the subscriptions -> no room roles and not read-only."""
+    if snapshot is None:
+        return room_capabilities(None, frozenset(), False)
+    room_roles, read_only = snapshot.rooms.get(room_id, (frozenset(), False))
+    return room_capabilities(snapshot.access, room_roles, read_only)
+
+
+def fetch_server_snapshot(client) -> ServerSnapshot:
+    """Network: access plus the room roles/read-only flags of every subscription. Raises
+    the client's RestApiError/AuthError on failure."""
+    access = fetch_server_access(client)
+    rooms = room_access_from_subscriptions(client.list_subscriptions())
+    return ServerSnapshot(access, rooms)
+
+
 def room_access_from_subscriptions(
     subscriptions: list[dict],
 ) -> dict[str, tuple[frozenset[str], bool]]:

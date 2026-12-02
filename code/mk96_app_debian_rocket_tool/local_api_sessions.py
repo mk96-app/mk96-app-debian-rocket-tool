@@ -246,12 +246,20 @@ def exposure_permissions(exposure: dict) -> frozenset[str]:
     return frozenset(p for p in PERMISSIONS if exposure.get(PERMISSION_CONFIG_KEYS[p]) is True)
 
 
-def effective_grant(grant: Grant | None, exposure: dict | None) -> Grant | None:
-    """Intersect a session grant with the current config exposure; None when nothing
-    is left."""
+def available_permissions(exposure: dict, capabilities: frozenset[str]) -> frozenset[str]:
+    """Permissions usable on an exposed room: allowed by the config AND by what the
+    Rocket.Chat user can do there (`capabilities`, see rc_capabilities)."""
+    return exposure_permissions(exposure) & capabilities
+
+
+def effective_grant(
+    grant: Grant | None, exposure: dict | None, capabilities: frozenset[str]
+) -> Grant | None:
+    """Intersect a session grant with the current config exposure and the Rocket.Chat
+    user's capabilities on that room; None when nothing is left."""
     if grant is None or exposure is None:
         return None
-    permissions = grant.permissions & exposure_permissions(exposure)
+    permissions = grant.permissions & available_permissions(exposure, capabilities)
     if not permissions:
         return None
     return Grant(grant.room_id, permissions)

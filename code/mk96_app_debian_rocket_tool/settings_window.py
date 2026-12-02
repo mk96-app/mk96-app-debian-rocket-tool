@@ -87,5 +87,8 @@ class SettingsWindow(Gtk.Window):
     def set_api_status(self, text: str | None) -> None:
         self.local_api.set_status(text)
 
+    def refresh_api_capabilities(self) -> None:
+        self.local_api.refresh_capabilities()
+
     def _on_switch_page(self, _notebook, _page, page_num: int) -> None:
         self.resize(*self._sizes[page_num])

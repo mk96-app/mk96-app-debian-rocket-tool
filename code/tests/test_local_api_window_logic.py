@@ -110,3 +110,16 @@ def test_template_rows_order_and_flags():
     assert [r[3] for r in template_rows(api_local)] == [True, False, False, False]
     api_local["plantilla_defecto"] = "gone"
     assert [r[3] for r in template_rows(api_local)] == [True, False, False, False]
+
+
+def test_flags_from_checks_never_write_permissions_the_rocket_user_lacks():
+    from mk96_app_debian_rocket_tool.local_api_window import flags_from_checks
+
+    active = {"READ": True, "POST": False, "EDIT": False, "DELETE": True, "CLEAN": False}
+    capabilities = frozenset({"READ", "POST", "DELETE"})
+    # EDIT and CLEAN are shown unticked but their stored flags must stay as they are.
+    assert flags_from_checks(active, capabilities) == {
+        "leer": True,
+        "publicar": False,
+        "borrar": True,
+    }

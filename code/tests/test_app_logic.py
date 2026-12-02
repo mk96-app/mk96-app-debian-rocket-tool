@@ -17,6 +17,7 @@ from mk96_app_debian_rocket_tool.local_api_routes import (
     SessionRequestOptions,
 )
 from mk96_app_debian_rocket_tool.local_api_sessions import Grant, SessionOptions
+from mk96_app_debian_rocket_tool.rc_capabilities import ServerAccess, ServerSnapshot
 from mk96_app_debian_rocket_tool.rest_client import AuthError, RestApiError
 
 EXPOSURE = {
@@ -186,7 +187,10 @@ OPTIONS = SessionOptions(ttl_hours=4, max_read=500, prefix_template="R ")
 
 
 class RecordingDialog:
-    def __init__(self, request, templates, default_template_id, ttl, max_read, on_done):
+    def __init__(
+        self, request, templates, default_template_id, ttl, max_read, on_done, capabilities_for
+    ):
+        self.capabilities_for = capabilities_for
         self.request = request
         self.templates = templates
         self.default_template_id = default_template_id
@@ -260,6 +264,7 @@ def test_open_approval_dialog_passes_snapshot_defaults_and_requested_options(
     assert dialog.default_template_id == "robot"
     assert (dialog.ttl, dialog.max_read) == (24, 100)
     assert dialog.request.requested == REQUESTED
+    assert dialog.capabilities_for == application._capabilities_for
 
 
 def test_open_approval_dialog_after_api_stopped_denies_without_opening(recording_dialog):
@@ -482,6 +487,7 @@ def test_start_local_api_wires_clean_confirmation_with_its_generation(monkeypatc
     application._start_local_api()
     assert built["kwargs"]["confirm_clean"](CLEAN_REQUEST) == "CONFIRMED"
     assert calls == [(CLEAN_REQUEST, 3)]
+    assert built["kwargs"]["capabilities_for"] == application._capabilities_for
 
 
 class FakeClipboard:
@@ -593,3 +599,131 @@ def test_manual_session_dialog_from_previous_run_creates_nothing():
     assert application._api_sessions.active() == []
     current = application._create_callback_for(2)
     assert current("tool", REAL_GRANTS, OPTIONS)
+
+
+# -- Rocket.Chat user capabilities (snapshot per server, fetched off the main thread) -----
+
+CLEANER = ServerSnapshot(
+    ServerAccess(frozenset({"admin"}), {"clean-channel-history": frozenset({"admin"})}, None, None),
+    {"rc-room": (frozenset(), False)},
+)
+
+
+class Rerenders:
+    """Records what the app asks to re-render when a snapshot changes."""
+
+    def __init__(self):
+        self.count = 0
+
+    def refresh_api_capabilities(self):
+        self.count += 1
+
+    refresh_capabilities = refresh_api_capabilities
+
+
+def _capabilities_app(connected=True):
+    application = Application.__new__(Application)  # no GTK
+    application._connections = {"srv-1": {"rest_client": "client-1", "connected": connected}}
+    application._rc_snapshots = {}
+    application._rc_fetching = set()
+    application._settings_window = None
+    application._new_session_dialog = None
+    application._pending_approval = None
+    return application
+
+
+class Jobs:
+    """Stands in for run_in_thread: keeps each job until the test runs it."""
+
+    def __init__(self):
+        self.pending = []
+
+    def __call__(self, work, on_done):
+        self.pending.append((work, on_done))
+
+    def run_all(self):
+        jobs, self.pending = self.pending, []
+        for work, on_done in jobs:
+            try:
+                result, error = work(), None
+            except Exception as exc:  # noqa: BLE001 - mirrors run_in_thread
+                result, error = None, exc
+            on_done(result, error)
+
+
+@pytest.fixture
+def jobs(monkeypatch):
+    runner = Jobs()
+    monkeypatch.setattr(app_module, "run_in_thread", runner)
+    return runner
+
+
+def test_capabilities_without_snapshot_are_read_and_post():
+    application = _capabilities_app()
+    assert application._capabilities_for(EXPOSURE) == {"READ", "POST"}
+
+
+def test_capability_refresh_runs_off_the_main_thread_and_publishes_snapshot(
+    monkeypatch, jobs
+):
+    fetched = []
+    monkeypatch.setattr(
+        app_module, "fetch_server_snapshot", lambda client: fetched.append(client) or CLEANER
+    )
+    application = _capabilities_app()
+    window, dialog = Rerenders(), Rerenders()
+    application._settings_window = window
+    application._new_session_dialog = dialog
+    application._refresh_capabilities("srv-1")
+    assert fetched == []  # nothing on the calling (main) thread
+    jobs.run_all()
+    assert fetched == ["client-1"]
+    assert application._capabilities_for(EXPOSURE) == {"READ", "POST", "CLEAN"}
+    assert (window.count, dialog.count) == (1, 1)
+    # Same answer again: nothing to re-render.
+    application._refresh_capabilities("srv-1")
+    jobs.run_all()
+    assert (window.count, dialog.count) == (1, 1)
+
+
+def test_failed_capability_refresh_keeps_last_snapshot(monkeypatch, jobs, caplog):
+    application = _capabilities_app()
+    application._rc_snapshots = {"srv-1": CLEANER}
+    before = application._rc_snapshots
+
+    def fail(_client):
+        raise RestApiError("GET https://chat/api?token=SECRET failed", status=500)
+
+    monkeypatch.setattr(app_module, "fetch_server_snapshot", fail)
+    application._settings_window = window = Rerenders()
+    application._refresh_capabilities("srv-1")
+    jobs.run_all()
+    assert application._rc_snapshots is before
+    assert application._capabilities_for(EXPOSURE) == {"READ", "POST", "CLEAN"}
+    assert window.count == 0
+    assert "srv-1" in caplog.text and "SECRET" not in caplog.text
+    # The failure released the slot: the next refresh runs.
+    application._refresh_capabilities("srv-1")
+    assert len(jobs.pending) == 1
+
+
+def test_capability_refresh_skipped_while_one_is_running(monkeypatch, jobs):
+    monkeypatch.setattr(app_module, "fetch_server_snapshot", lambda _client: CLEANER)
+    application = _capabilities_app()
+    application._refresh_capabilities("srv-1")
+    application._refresh_capabilities("srv-1")
+    assert len(jobs.pending) == 1
+    application._refresh_capabilities("unknown-server")
+    assert len(jobs.pending) == 1
+
+
+def test_capability_refresh_triggers(monkeypatch):
+    application = _capabilities_app()
+    application._connections["srv-2"] = {"rest_client": "client-2", "connected": False}
+    refreshed = []
+    application._refresh_capabilities = refreshed.append
+    assert application._on_capabilities_timer() is app_module.GLib.SOURCE_CONTINUE
+    assert refreshed == ["srv-1"]  # only connected servers
+    refreshed.clear()
+    application._refresh_all_capabilities()
+    assert refreshed == ["srv-1"]

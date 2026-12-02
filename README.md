@@ -192,7 +192,9 @@ si lo permites, editen, borren o vacíen mensajes, siempre con tu aprobación. V
    **Leer**, **Publicar**, **Editar**, **Borrar** y **Limpiar** (ver
    [Editar, borrar y limpiar](#editar-borrar-y-limpiar)). Editar, Borrar y Limpiar vienen
    desmarcados, también en las salas que ya tenías expuestas. Una sala sin ningún permiso no
-   se ofrece a nadie.
+   se ofrece a nadie. Los permisos que tu usuario de Rocket.Chat no tiene en esa sala salen
+   desmarcados y desactivados (ver [Permisos según tu usuario de
+   Rocket.Chat](#permisos-según-tu-usuario-de-rocketchat)).
 
 La pestaña también lista las sesiones activas y permite revocarlas o **renovarlas** (el
 contador de caducidad vuelve a empezar con la misma duración y el token no cambia; no se
@@ -304,8 +306,8 @@ id antiguo da `400`.
   **Detalles** (desplegable), la cadena de procesos (nombre del ejecutable y, si difiere,
   su nombre de proceso entre paréntesis, p. ej. `2.1.332 (claude)`) y el PID. Además
   muestra las salas expuestas; puedes reducir sus permisos (Leer, Publicar, Editar, Borrar,
-  Limpiar) antes de permitir. Una sesión nunca recibe más de lo que permiten los ajustes, y
-  los cambios en los ajustes se aplican a las sesiones abiertas.
+  Limpiar) antes de permitir. Una sesión nunca recibe más de lo que permiten los ajustes y
+  tu usuario de Rocket.Chat, y los cambios en ambos se aplican a las sesiones abiertas.
 - En la misma ventana eliges, **para esa sesión**, el prefijo, la duración (de 1 h a 1 año, o sin caducidad)
   y la lectura máxima (100 / 500 / 1000). Aparecen preseleccionados los que pidió el cliente
   (ver arriba) o, si no pidió nada, los de la pestaña.
@@ -322,6 +324,28 @@ id antiguo da `400`.
 - Todo mensaje publicado empieza por el prefijo de la sesión (si lo hay); los mensajes que
   devuelve la API no llevan ninguna marca especial.
 - Publicar puede marcar la sala como leída en Rocket.Chat para tu cuenta.
+
+### Permisos según tu usuario de Rocket.Chat
+
+Los cinco permisos dependen también de lo que **tu usuario de Rocket.Chat** puede hacer en
+cada sala. La app lo lee al conectar, cada 15 minutos y al abrir la pestaña **API local**
+(roles, permisos del servidor, suscripciones y los ajustes de edición/borrado):
+
+| Permiso | Disponible si tu usuario tiene… |
+|---|---|
+| Leer | siempre |
+| Publicar | siempre; en salas de solo lectura, `post-readonly` |
+| Editar | `edit-message`, o la edición de mensajes está activada en el servidor (`Message_AllowEditing`) |
+| Borrar | `delete-message`, o `delete-own-message` con el borrado activado (`Message_AllowDeleting`) |
+| Limpiar | `clean-channel-history` (normalmente solo lo tiene un administrador) |
+
+- En la pestaña, en la ventana de aprobación y en la de nueva sesión, un permiso que no tienes
+  sale **desmarcado y desactivado**, con el aviso "Tu usuario de Rocket.Chat no tiene este
+  permiso". Tu ajuste guardado no se toca: si recuperas el permiso, vuelve a aplicarse.
+- Una sesión nunca puede usar un permiso que tu usuario no tiene: si lo pierdes con la sesión
+  abierta, la siguiente petición que lo use responde `403`.
+- Hasta la primera lectura (p. ej. si Rocket.Chat no responde al arrancar) solo están
+  disponibles **Leer** y **Publicar**. Si una lectura posterior falla, se mantiene la última.
 
 ### Editar, borrar y limpiar
 
@@ -374,7 +398,8 @@ curl --unix-socket "$S" -X POST http://local/v1/rooms/<roomId>/messages:clean \
   abierta responde `409` y no afecta a la primera.
 - La respuesta **no dice cuántos mensajes se borraron**: Rocket.Chat no lo informa.
 - Tu usuario de Rocket.Chat necesita el permiso del servidor **`clean-channel-history`** para
-  limpiar (y los habituales para editar y borrar mensajes); si Rocket.Chat rechaza la acción
+  limpiar (y los habituales para editar y borrar mensajes; ver [Permisos según tu usuario de
+  Rocket.Chat](#permisos-según-tu-usuario-de-rocketchat)); si Rocket.Chat rechaza la acción
   (sin permiso, mensaje de otra sala, tiempo de edición pasado...) la API responde `422`.
   Si el servidor no está conectado, la conexión falla o se agota el tiempo, `503` (en limpiar,
   el detalle avisa de que la limpieza pudo aplicarse).

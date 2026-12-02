@@ -113,7 +113,9 @@ python3 -m pytest                        # corre los tests de lógica pura
   sonido, enlace y notas. La validación está en `validate_meeting_form` (pura).
 - **`local_api_sessions.py`** — lógica pura de la API local (sin E/S ni GTK, testeada):
   creación de tokens (`secrets.token_urlsafe(32)`, solo se guarda el SHA-256, comparado con
-  `hmac.compare_digest`), caducidad (`expires_at` es `None` en las sesiones sin caducidad, que nunca expiran ni se podan), permisos intersectados con la config en cada petición,
+  `hmac.compare_digest`), caducidad (`expires_at` es `None` en las sesiones sin caducidad, que nunca expiran ni se podan), permisos intersectados en cada petición con la config y con
+  lo que puede hacer el usuario de Rocket.Chat en esa sala (`effective_grant(grant, exposure,
+  capabilities)`; `available_permissions` = flags de la config ∩ capacidades),
   limitación de inicios de sesión (uno pendiente; 3 denegaciones/caducidades en 10 min
   bloquean los inicios 10 min) y limitador de 120 acciones/min por sesión (publicar, editar y
   borrar comparten el mismo cupo). Permisos por sala, en este orden: `READ`, `POST`, `EDIT`,
@@ -144,10 +146,25 @@ python3 -m pytest                        # corre los tests de lógica pura
   sola limpieza pendiente (`409`), pide la confirmación con el callback `confirm_clean`
   (`CleanRequest` → `CONFIRMED`/`DENIED`/`TIMEOUT`; las dos últimas → `403` con ese código)
   y, tras la confirmación, vuelve a autenticar la petición (sesión revocada o caducada → `401`)
-  y a comprobar el permiso antes de llamar a Rocket.Chat. La respuesta no lleva número
+  y a comprobar el permiso (config y capacidades) antes de llamar a Rocket.Chat. La respuesta no lleva número
   de mensajes borrados porque `rooms.cleanHistory` no lo devuelve. Los rechazos de
   Rocket.Chat (HTTP 400 o 403) dan `422`; un servidor no disponible o un fallo de red/timeout
   dan `503` (en limpiar, el detalle avisa de que pudo aplicarse), igual que al publicar.
+  Todas las comprobaciones de permiso (leer, publicar, editar, borrar, limpiar, incluida la
+  segunda tras la confirmación), el JSON de salas/sesión y las salas que se ofrecen al iniciar
+  sesión usan además `capabilities_for(exposure)` (inyectado; solo lee la instantánea en
+  memoria, sin red ni GTK): un permiso que el usuario de Rocket.Chat pierde da `403` en la
+  siguiente petición aunque la casilla siga marcada.
+- **`rc_capabilities.py`** — qué puede hacer el usuario de Rocket.Chat en cada sala.
+  `ServerAccess` (roles globales de `/me`, tabla permiso→roles de `permissions.listAll`,
+  `Message_AllowEditing`/`Message_AllowDeleting` o `None` si no se pueden leer) y
+  `room_capabilities` (pura) aplican la tabla: READ siempre; POST salvo sala de solo lectura
+  sin `post-readonly`; EDIT con `edit-message` o edición permitida; DELETE con `delete-message`,
+  o `delete-own-message` con borrado permitido; CLEAN con `clean-channel-history`. Los roles de
+  sala (owner/moderator/leader) y el `ro` salen de las suscripciones. `ServerSnapshot` (acceso +
+  salas) es inmutable; `exposure_capabilities(snapshot, room_id)` da READ/POST sin instantánea
+  y trata una sala que no está en las suscripciones como sin roles ni solo lectura;
+  `fetch_server_snapshot(client)` hace las llamadas de red.
 - **`local_api_server.py`** — capa fina de E/S: HTTP/1.1 sobre el socket Unix
   `$XDG_RUNTIME_DIR/mk96-rocket-tool/api.sock` (carpeta `0700`, socket `0600`, sin alternativa
   si falta `XDG_RUNTIME_DIR`), detección de socket obsoleto, `SO_PEERCRED` para obtener la
@@ -157,7 +174,9 @@ python3 -m pytest                        # corre los tests de lógica pura
 - **`api_approval_dialog.py`** — ventana que aparece cuando un programa local pide una
   sesión: nombre del cliente, Programa, Carpeta, Detalles (cadena de procesos y PID) y salas
   expuestas, con casillas de los cinco permisos (leer, publicar, editar, borrar, limpiar)
-  para reducirlos, y selectores de
+  para reducirlos (las que el usuario de Rocket.Chat no tiene salen desmarcadas y desactivadas,
+  con el tooltip "Tu usuario de Rocket.Chat no tiene este permiso": `check_state` y
+  `apply_capabilities`, que también se usa al llegar una instantánea nueva), y selectores de
   prefijo (plantilla o "Sin prefijo"), duración y lectura máxima de esa sesión; los valores
   iniciales salen de lo que pidió el cliente (marcados "(solicitado)") o de los de la pestaña
   (`initial_selection`, pura); deniega sola a los 60 s. Se abre con
@@ -170,14 +189,16 @@ python3 -m pytest                        # corre los tests de lógica pura
   desde fuera sin decidir. Solo recoge la decisión; no llama a Rocket.Chat.
 - **`manual_session_dialog.py`** — ventana (`NewSessionDialog`) para crear una sesión a mano:
   nombre del cliente, salas (leer, publicar, editar, borrar, limpiar), prefijo, duración y lectura máxima; "Crear" se
-  habilita solo con nombre válido y algún permiso (`can_create`, pura). Delega la creación en un
+  habilita solo con nombre válido y algún permiso disponible (config y usuario de
+  Rocket.Chat; `can_create`, pura). Delega la creación en un
   callback que devuelve el token y lo muestra con un botón "Copiar"; los errores del callback se
   muestran sin token y la ventana no es modal. Reutiliza los constructores de `api_approval_dialog.py`.
 - **`local_api_window.py`** — pestaña "API local" de la ventana de Configuración: interruptor,
   duración y límite de lectura por defecto, tabla de plantillas de prefijo (las dos de fábrica
   `client-bot` y `bot`, con 🔒 y sin botones, más las propias; botón de opción para la
   predeterminada), salas expuestas con cinco columnas de permisos (Leer, Publicar, Editar,
-  Borrar, Limpiar) y
+  Borrar, Limpiar; un permiso que el usuario de Rocket.Chat no tiene sale desmarcado y
+  desactivado, y al guardar `flags_from_checks` lo deja fuera para no reescribir su flag) y
   sesiones activas (dos líneas por sesión, `describe_session`) con revocación, "Renovar" (solo sesiones con caducidad), "+ Nueva sesión" y
   "Copiar token" (solo sesiones manuales). Solo edita la config y avisa por callbacks; `app.py` es
   dueña del servidor y de las sesiones. El selector de salas (`gtk_helpers.open_room_picker`)
@@ -194,7 +215,15 @@ python3 -m pytest                        # corre los tests de lógica pura
   espera como mucho 65 s y, si se rinde, lo marca abandonado (una confirmación tardía no borra
   nada), cierra la ventana con `close_without_result()` y devuelve `TIMEOUT`; si la API se
   paró antes de abrirla devuelve `DENIED` sin abrirla, y parar la API con la ventana abierta la
-  cierra y despierta la petición con `TIMEOUT`. `tray.py` muestra un submenú "Sesiones API" dentro de
+  cierra y despierta la petición con `TIMEOUT`. Capacidades de Rocket.Chat: `app.py` guarda
+  en `_rc_snapshots` un `ServerSnapshot` por servidor; al conectar (estado "conectado"), cada
+  15 min (`GLib.timeout_add_seconds` en el hilo principal) y al abrir la pestaña "API local",
+  `_refresh_capabilities` lanza `fetch_server_snapshot` en un hilo (`run_in_thread`; uno a la
+  vez por servidor). El resultado vuelve al hilo principal, que asigna un diccionario nuevo
+  (nunca lo modifica, así los hilos de petición siempre leen una instantánea completa) y
+  redibuja la pestaña, la ventana de aprobación y la de nueva sesión si cambió. Un fallo deja
+  un aviso en el log (solo el tipo de error) y conserva la última instantánea; sin ninguna,
+  solo Leer y Publicar. `_capabilities_for(exposure)` solo lee esa instantánea. `tray.py` muestra un submenú "Sesiones API" dentro de
   Herramientas (una entrada por sesión para revocarla, más "Nueva sesión..." y "Revocar todas")
   solo mientras la API está activa; las sesiones manuales añaden "Copiar token" y las que caducan, "Renovar". `app.py` crea las
   sesiones manuales (`_create_manual_session`), copia el token al portapapeles

@@ -1,7 +1,8 @@
 """Settings tab "API local": the owner turns the local API on, picks which rooms are
 exposed (per server) with per-room permissions (read, post, edit, delete, clean), sets the limits and sees/revokes the
 active sessions. It only edits the config and reports through callbacks; the app owns
-the server and the sessions."""
+the server and the sessions. A permission the owner's Rocket.Chat user lacks in a room is
+shown unticked and disabled, and its stored flag is left as it is."""
 
 import logging
 import os
@@ -16,6 +17,7 @@ from gi.repository import GLib, Gtk, Pango
 from mk96_app_debian_rocket_tool.api_approval_dialog import (
     GRID_PERMISSIONS,
     NO_PREFIX_LABEL,
+    check_state,
     short_path,
 )
 from mk96_app_debian_rocket_tool.config import (
@@ -127,6 +129,17 @@ def template_rows(api_local: dict) -> list[tuple[str | None, str, str, bool, boo
     return rows
 
 
+def flags_from_checks(active: dict[str, bool], capabilities: frozenset[str]) -> dict[str, bool]:
+    """Config flags to save from a row of the exposed-rooms table ({permission: ticked}).
+    Permissions the Rocket.Chat user lacks are left out, so their stored flag is never
+    rewritten by the unticked checkbox that stands for them."""
+    return {
+        PERMISSION_CONFIG_KEYS[permission]: ticked
+        for permission, ticked in active.items()
+        if permission in capabilities
+    }
+
+
 def _section_title(text: str) -> Gtk.Label:
     label = Gtk.Label(xalign=0)
     label.set_markup(f"<b>{GLib.markup_escape_text(text)}</b>")
@@ -135,11 +148,14 @@ def _section_title(text: str) -> Gtk.Label:
 
 class LocalApiWindow(Gtk.Box):
     def __init__(self, config: dict, callbacks: dict):
-        """callbacks: on_config_changed(config), on_revoke(session_id); optional (absent-safe):
-        on_new_session(), on_copy_token(session_id), on_renew(session_id)."""
+        """callbacks: on_config_changed(config), on_revoke(session_id),
+        capabilities_for(exposure) -> frozenset of permissions the Rocket.Chat user has
+        there; optional (absent-safe): on_new_session(), on_copy_token(session_id),
+        on_renew(session_id), on_opened() (the tab was shown)."""
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self._config = config
         self._callbacks = callbacks
+        self._capabilities_for = callbacks["capabilities_for"]
         self._known_rooms_by_server: dict[str, list] = {}
         self._server_status: dict[str, str] = {}
         self._selected_server_id: str | None = None
@@ -189,6 +205,8 @@ class LocalApiWindow(Gtk.Box):
         self._refresh_sessions()
         self.show_all()
         self._status_label.hide()
+        # A notebook page is mapped when it becomes the visible tab.
+        self.connect("map", lambda _widget: self._call_optional("on_opened"))
 
     # -- State pushed by the app ----------------------------------------------------------
 
@@ -204,6 +222,10 @@ class LocalApiWindow(Gtk.Box):
 
     def set_known_rooms(self, servidor_id: str, rooms: list) -> None:
         self._known_rooms_by_server[servidor_id] = rooms
+
+    def refresh_capabilities(self) -> None:
+        """A new Rocket.Chat capabilities snapshot arrived: redraw the exposed rooms."""
+        self._refresh_rooms_list()
 
     def set_server_status(self, servidor_id: str, status: str, detail: str | None = None) -> None:
         self._server_status[servidor_id] = status
@@ -312,18 +334,22 @@ class LocalApiWindow(Gtk.Box):
         label.set_ellipsize(Pango.EllipsizeMode.END)
         row.pack_start(label, True, True, 0)
 
+        capabilities = self._capabilities_for(exposure)
         checks: dict[str, Gtk.CheckButton] = {}
         for permission, _title in GRID_PERMISSIONS:
+            stored = exposure[PERMISSION_CONFIG_KEYS[permission]]
+            active, sensitive, tooltip = check_state(permission, stored, True, capabilities)
             check = Gtk.CheckButton()
-            check.set_active(exposure[PERMISSION_CONFIG_KEYS[permission]])
+            check.set_active(active)
+            check.set_sensitive(sensitive)
+            check.set_tooltip_text(tooltip)
             check.set_size_request(70, -1)
-            checks[PERMISSION_CONFIG_KEYS[permission]] = check
+            checks[permission] = check
 
         def on_permissions_toggled(_widget) -> None:
+            active = {permission: check.get_active() for permission, check in checks.items()}
             set_exposure_permissions(
-                self._config,
-                exposure["id"],
-                {key: check.get_active() for key, check in checks.items()},
+                self._config, exposure["id"], flags_from_checks(active, capabilities)
             )
             self._emit_config_changed()
 

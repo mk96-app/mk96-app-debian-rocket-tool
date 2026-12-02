@@ -2,7 +2,8 @@
 
 The app opens it (main thread, via GLib.idle_add) when a local program asks for a
 session: the owner allows or denies it and picks which exposed rooms it can use, and
-with which permissions.
+with which permissions. A permission the owner's Rocket.Chat user lacks in a room is shown
+unticked and disabled.
 It only collects the decision; creating the session is up to whoever opens it.
 """
 
@@ -21,7 +22,11 @@ from mk96_app_debian_rocket_tool.config import (
     NO_EXPIRY,
     describe_ttl,
 )
-from mk96_app_debian_rocket_tool.local_api_routes import ApprovalRequest, SessionRequestOptions
+from mk96_app_debian_rocket_tool.local_api_routes import (
+    ApprovalRequest,
+    CapabilitiesFn,
+    SessionRequestOptions,
+)
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     PERMISSION_CLEAN,
     PERMISSION_DELETE,
@@ -30,6 +35,7 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     PERMISSION_READ,
     Grant,
     SessionOptions,
+    available_permissions,
     exposure_permissions,
 )
 
@@ -54,16 +60,32 @@ GRID_PERMISSIONS = (
     (PERMISSION_DELETE, "Borrar"),
     (PERMISSION_CLEAN, "Limpiar"),
 )
+MISSING_CAPABILITY_TOOLTIP = "Tu usuario de Rocket.Chat no tiene este permiso"
+
+
+def check_state(
+    permission: str, ticked: bool, editable: bool, capabilities: frozenset[str]
+) -> tuple[bool, bool, str | None]:
+    """(active, sensitive, tooltip) of one rooms-grid checkbox. A permission the
+    Rocket.Chat user lacks is always unticked and insensitive, with
+    MISSING_CAPABILITY_TOOLTIP, whatever is ticked or stored in the config."""
+    if permission not in capabilities:
+        return False, False, MISSING_CAPABILITY_TOOLTIP
+    return ticked, editable, None
 
 
 def grants_from_selection(
-    exposures: list[dict], selection: dict[str, frozenset[str]]
+    exposures: list[dict],
+    selection: dict[str, frozenset[str]],
+    capabilities_for: CapabilitiesFn,
 ) -> dict[str, Grant]:
     """Grants (by exposure id) for what the owner ticked ({exposure id: permissions}),
-    clipped to what the config allows; rooms left with no permission are dropped."""
+    clipped to what the config allows and the Rocket.Chat user can do; rooms left with
+    no permission are dropped."""
     grants: dict[str, Grant] = {}
     for exposure in exposures:
-        permissions = selection.get(exposure["id"], frozenset()) & exposure_permissions(exposure)
+        available = available_permissions(exposure, capabilities_for(exposure))
+        permissions = selection.get(exposure["id"], frozenset()) & available
         if permissions:
             grants[exposure["id"]] = Grant(exposure["id"], permissions)
     return grants
@@ -74,6 +96,7 @@ def initial_selection(
     requested: SessionRequestOptions,
     defaults: dict,
     template_ids: Collection[str],
+    capabilities_for: CapabilitiesFn,
 ) -> dict:
     """Initial values of the popup: what the client requested, else the owner's
     defaults (`defaults`: "template_id", "ttl_hours", "max_read").
@@ -81,16 +104,17 @@ def initial_selection(
     Returns "checks" ({exposure id: frozenset of permissions}), "template_id", "ttl_hours",
     "max_read" and "requested" ({"template", "ttl_hours", "max_read", "permissions":
     bool}) telling which values came from the request, to mark them in the popup.
-    Requested permissions apply to every room, clipped to what it allows; without them
-    every allowed permission starts ticked. A requested template that is no longer in
-    `template_ids` (deleted after the login was validated) falls back to the default."""
+    Requested permissions apply to every room, clipped to what it allows and what the
+    Rocket.Chat user can do there; without them every available permission starts
+    ticked. A requested template that is no longer in `template_ids` (deleted after the
+    login was validated) falls back to the default."""
     perms = requested.permissions
     ttl_requested = requested.no_expiry or requested.ttl_hours is not None
     ttl_hours = NO_EXPIRY if requested.no_expiry else requested.ttl_hours
     checks = {}
     for exposure in exposures:
-        allowed = exposure_permissions(exposure)
-        checks[exposure["id"]] = allowed if perms is None else allowed & perms
+        available = available_permissions(exposure, capabilities_for(exposure))
+        checks[exposure["id"]] = available if perms is None else available & perms
     template_flag = requested.template_requested and (
         requested.template_id is None or requested.template_id in template_ids
     )
@@ -137,12 +161,14 @@ def build_rooms_section(
     box: Gtk.Box,
     exposures: list[dict],
     checks: dict[str, frozenset[str]],
+    capabilities_for: CapabilitiesFn,
     title_markup: str = "<b>Salas</b>",
 ) -> dict[str, dict[str, Gtk.CheckButton]]:
     """Pack the rooms table into `box`: a fixed header (outside the scrolled area so it
     stays visible) and one row per exposure with a checkbox per GRID_PERMISSIONS column,
     starting at `checks` ({exposure id: permissions}); permissions the config forbids
-    are insensitive. Returns {exposure id: {permission: check}}, see selection_from_checks."""
+    or the Rocket.Chat user lacks are insensitive (see apply_capabilities). Returns
+    {exposure id: {permission: check}}, see selection_from_checks."""
     # One size group per column keeps the header titles aligned with the checkboxes below.
     columns = [Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL) for _ in GRID_PERMISSIONS]
     header = Gtk.Grid(column_spacing=12)
@@ -162,13 +188,11 @@ def build_rooms_section(
         name = Gtk.Label(label=exposure["nombre"], xalign=0)
         name.set_hexpand(True)
         grid.attach(name, 0, row, 1, 1)
-        allowed = exposure_permissions(exposure)
         row_checks: dict[str, Gtk.CheckButton] = {}
         for index, ((permission, _title), column) in enumerate(zip(GRID_PERMISSIONS, columns)):
             check = Gtk.CheckButton()
             check.set_halign(Gtk.Align.CENTER)
             check.set_active(permission in checks[exposure["id"]])
-            check.set_sensitive(permission in allowed)
             grid.attach(check, index + 1, row, 1, 1)
             column.add_widget(check)
             row_checks[permission] = check
@@ -179,7 +203,28 @@ def build_rooms_section(
     scroll.set_max_content_height(220)
     scroll.add(grid)
     box.pack_start(scroll, False, False, 0)
+    apply_capabilities(result, exposures, capabilities_for)
     return result
+
+
+def apply_capabilities(
+    checks: dict[str, dict[str, Gtk.CheckButton]],
+    exposures: list[dict],
+    capabilities_for: CapabilitiesFn,
+) -> None:
+    """Main thread: update the checkboxes of build_rooms_section to the current
+    capabilities (on build and whenever a new snapshot arrives). A lost permission is
+    unticked; one that comes back is enabled but left unticked."""
+    for exposure in exposures:
+        allowed = exposure_permissions(exposure)
+        capabilities = capabilities_for(exposure)
+        for permission, check in checks[exposure["id"]].items():
+            active, sensitive, tooltip = check_state(
+                permission, check.get_active(), permission in allowed, capabilities
+            )
+            check.set_active(active)
+            check.set_sensitive(sensitive)
+            check.set_tooltip_text(tooltip)
 
 
 def selection_from_checks(
@@ -255,16 +300,20 @@ class ApprovalDialog(Gtk.Dialog):
         default_ttl_hours: int,
         default_max_read: int,
         on_done: Callable[[str, dict[str, Grant], SessionOptions | None], None],
+        capabilities_for: CapabilitiesFn,
     ):
         """`on_done(decision, grants, options)` is called exactly once: "ALLOWED" with the
         chosen grants and session options, or "DENIED" (button or window X) / "TIMEOUT"
-        with no grants and no options. `templates` is the current list (never cached by
-        id across config reloads); the combos start at the options the client requested
-        (`request.requested`, marked "(solicitado)") or else at the owner's defaults."""
+        with no grants and no options. `capabilities_for(exposure)` tells what the
+        Rocket.Chat user can do in each room (read on the main thread). `templates` is the
+        current list (never cached by id across config reloads); the combos start at the
+        options the client requested (`request.requested`, marked "(solicitado)") or else
+        at the owner's defaults."""
         super().__init__(title="Solicitud de acceso a la API local", modal=False)
         self._exposures = request.exposures
         self._templates = list(templates)
         self._on_done = on_done
+        self._capabilities_for = capabilities_for
         self._finished = False
         self._remaining_s = APPROVAL_TIMEOUT_S
         self._timer_id: int | None = None
@@ -300,13 +349,16 @@ class ApprovalDialog(Gtk.Dialog):
                 "max_read": default_max_read,
             },
             [t["id"] for t in self._templates],
+            capabilities_for,
         )
         marked = initial["requested"]
 
         rooms_title = "<b>Salas</b>"
         if marked["permissions"]:
             rooms_title += f" <small>{REQUESTED_MARK}</small>"
-        self._checks = build_rooms_section(box, self._exposures, initial["checks"], rooms_title)
+        self._checks = build_rooms_section(
+            box, self._exposures, initial["checks"], capabilities_for, rooms_title
+        )
 
         options = Gtk.Grid(column_spacing=12, row_spacing=4)
         self._prefix_combo = build_prefix_combo(self._templates, initial["template_id"])
@@ -348,6 +400,10 @@ class ApprovalDialog(Gtk.Dialog):
             mark.set_tooltip_text("Valor pedido por el cliente; puedes cambiarlo.")
             grid.attach(mark, 2, row, 1, 1)
 
+    def refresh_capabilities(self) -> None:
+        """Main thread: a new capabilities snapshot arrived."""
+        apply_capabilities(self._checks, self._exposures, self._capabilities_for)
+
     def _selected_options(self) -> SessionOptions:
         return selected_options(
             self._templates, self._prefix_combo, self._ttl_combo, self._read_combo
@@ -379,7 +435,7 @@ class ApprovalDialog(Gtk.Dialog):
             selection = selection_from_checks(self._checks)
             self._finish(
                 DECISION_ALLOWED,
-                grants_from_selection(self._exposures, selection),
+                grants_from_selection(self._exposures, selection, self._capabilities_for),
                 self._selected_options(),
             )
         else:  # Denegar button, window X or Escape
