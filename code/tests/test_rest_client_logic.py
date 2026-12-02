@@ -444,3 +444,39 @@ def test_new_calls_map_http_errors_like_send_message(monkeypatch, call, code, er
     with pytest.raises(error) as exc_info:
         call(RestClient("https://chat.example.com", "uid", "tok"))
     assert exc_info.value.status == code
+
+
+def test_get_own_roles_reads_me(monkeypatch):
+    client, calls = _capturing_client(monkeypatch, {"roles": ["employee", "x"]})
+    assert client.get_own_roles() == ["employee", "x"]
+    assert calls == [("GET", "me", None, None)]
+
+
+def test_get_own_roles_missing_is_empty(monkeypatch):
+    client, _ = _capturing_client(monkeypatch, {})
+    assert client.get_own_roles() == []
+
+
+def test_list_permission_roles_maps_update(monkeypatch):
+    client, calls = _capturing_client(monkeypatch, {
+        "update": [{"_id": "edit-message", "roles": ["admin"]}, {"_id": "x"}, {"roles": ["a"]}],
+        "remove": [{"_id": "gone", "roles": ["z"]}],
+    })
+    assert client.list_permission_roles() == {"edit-message": ["admin"], "x": []}
+    assert calls == [("GET", "permissions.listAll", None, None)]
+
+
+def test_get_public_settings_queries_ids_and_filters(monkeypatch):
+    import json
+    client, calls = _capturing_client(monkeypatch, {"settings": [
+        {"_id": "Message_AllowEditing", "value": True},
+        {"_id": "Other", "value": 1},
+    ]})
+    result = client.get_public_settings(["Message_AllowEditing", "Message_AllowDeleting"])
+    assert result == {"Message_AllowEditing": True}
+    method, path, params, _ = calls[0]
+    assert (method, path) == ("GET", "settings.public")
+    assert json.loads(params["query"]) == {
+        "_id": {"$in": ["Message_AllowEditing", "Message_AllowDeleting"]}
+    }
+    assert params["count"] == 2

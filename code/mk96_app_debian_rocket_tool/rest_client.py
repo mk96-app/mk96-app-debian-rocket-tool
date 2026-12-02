@@ -182,6 +182,42 @@ class RestClient:
             self._own_username = response.get("username")
         return self._own_username
 
+    def get_own_roles(self) -> list[str]:
+        """Global Rocket.Chat roles of the user (GET me)."""
+        roles = self._request("GET", "me").get("roles")
+        return [r for r in roles if isinstance(r, str)] if isinstance(roles, list) else []
+
+    def list_permission_roles(self) -> dict[str, list[str]]:
+        """Workspace permission id -> roles that hold it (GET permissions.listAll,
+        `update` list only)."""
+        response = self._request("GET", "permissions.listAll")
+        result = {}
+        for item in response.get("update", []):
+            permission_id = item.get("_id")
+            if not permission_id:
+                continue
+            roles = item.get("roles")
+            result[permission_id] = list(roles) if isinstance(roles, list) else []
+        return result
+
+    def get_public_settings(self, ids: list[str]) -> dict[str, object]:
+        """Values of the given public settings (GET settings.public). The endpoint is
+        paginated, so the ids are requested with a `_id $in` query; only requested ids
+        that appear in the answer are returned."""
+        wanted = list(ids)
+        if not wanted:
+            return {}
+        params = {
+            "query": json.dumps({"_id": {"$in": wanted}}),
+            "count": len(wanted),
+        }
+        response = self._request("GET", "settings.public", params=params)
+        return {
+            item["_id"]: item.get("value")
+            for item in response.get("settings", [])
+            if item.get("_id") in wanted
+        }
+
     def list_rooms(self) -> list:
         """Lista de salas/DMs visibles para el usuario, para el buscador de reglas."""
         response = self._request("GET", "rooms.get")

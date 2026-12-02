@@ -1,0 +1,122 @@
+import pytest
+
+from mk96_app_debian_rocket_tool.local_api_sessions import (
+    PERMISSION_CLEAN,
+    PERMISSION_DELETE,
+    PERMISSION_EDIT,
+    PERMISSION_POST,
+    PERMISSION_READ,
+)
+from mk96_app_debian_rocket_tool.rc_capabilities import (
+    ServerAccess,
+    fetch_server_access,
+    room_access_from_subscriptions,
+    room_capabilities,
+)
+
+
+def _access(perms=None, roles=(), editing=None, deleting=None):
+    return ServerAccess(
+        global_roles=frozenset(roles),
+        permission_roles={k: frozenset(v) for k, v in (perms or {}).items()},
+        allow_editing=editing,
+        allow_deleting=deleting,
+    )
+
+
+def caps(access, room_roles=(), read_only=False):
+    return room_capabilities(access, frozenset(room_roles), read_only)
+
+
+def test_none_access_gives_read_and_post():
+    assert caps(None) == {PERMISSION_READ, PERMISSION_POST}
+
+
+def test_no_roles_no_settings_only_read_and_post():
+    assert caps(_access()) == {PERMISSION_READ, PERMISSION_POST}
+
+
+@pytest.mark.parametrize("permission_id, permission", [
+    ("edit-message", PERMISSION_EDIT),
+    ("delete-message", PERMISSION_DELETE),
+    ("clean-channel-history", PERMISSION_CLEAN),
+])
+def test_permission_by_global_role(permission_id, permission):
+    access = _access({permission_id: ["admin"]}, roles=["admin"])
+    assert permission in caps(access)
+    assert permission not in caps(_access({permission_id: ["admin"]}, roles=["employee"]))
+
+
+@pytest.mark.parametrize("permission_id, permission", [
+    ("edit-message", PERMISSION_EDIT),
+    ("delete-message", PERMISSION_DELETE),
+    ("clean-channel-history", PERMISSION_CLEAN),
+])
+def test_permission_by_room_role(permission_id, permission):
+    access = _access({permission_id: ["owner"]}, roles=["employee"])
+    assert permission in caps(access, room_roles=["owner"])
+    assert permission not in caps(access, room_roles=["leader"])
+
+
+def test_edit_by_setting_only():
+    assert PERMISSION_EDIT in caps(_access(editing=True))
+    assert PERMISSION_EDIT not in caps(_access(editing=False))
+    assert PERMISSION_EDIT not in caps(_access(editing=None))
+
+
+def test_delete_own_needs_setting_on():
+    perms = {"delete-own-message": ["employee"]}
+    assert PERMISSION_DELETE in caps(_access(perms, roles=["employee"], deleting=True))
+    assert PERMISSION_DELETE not in caps(_access(perms, roles=["employee"], deleting=False))
+    assert PERMISSION_DELETE not in caps(_access(perms, roles=["employee"], deleting=None))
+    assert PERMISSION_DELETE not in caps(_access(perms, roles=["other"], deleting=True))
+
+
+def test_delete_message_does_not_need_setting():
+    access = _access({"delete-message": ["employee"]}, roles=["employee"], deleting=False)
+    assert PERMISSION_DELETE in caps(access)
+
+
+def test_read_only_room_needs_post_readonly():
+    assert PERMISSION_POST not in caps(_access(), read_only=True)
+    access = _access({"post-readonly": ["owner"]})
+    assert PERMISSION_POST in caps(access, room_roles=["owner"], read_only=True)
+    assert PERMISSION_POST in caps(_access({"post-readonly": ["admin"]}, roles=["admin"]), read_only=True)
+    assert PERMISSION_READ in caps(_access(), read_only=True)
+
+
+def test_subscriptions_parsing():
+    result = room_access_from_subscriptions([
+        {"rid": "a", "roles": ["owner", "leader"], "ro": True},
+        {"rid": "b"},
+        {"name": "no-rid"},
+    ])
+    assert result == {
+        "a": (frozenset({"owner", "leader"}), True),
+        "b": (frozenset(), False),
+    }
+
+
+class FakeClient:
+    def get_own_roles(self):
+        return ["employee"]
+
+    def list_permission_roles(self):
+        return {"edit-message": ["admin"]}
+
+    def get_public_settings(self, ids):
+        assert set(ids) == {"Message_AllowEditing", "Message_AllowDeleting"}
+        return {"Message_AllowEditing": True}
+
+
+def test_fetch_server_access_combines_calls():
+    access = fetch_server_access(FakeClient())
+    assert access == _access({"edit-message": ["admin"]}, roles=["employee"], editing=True, deleting=None)
+
+
+def test_fetch_server_access_non_bool_setting_is_none():
+    class Odd(FakeClient):
+        def get_public_settings(self, ids):
+            return {"Message_AllowEditing": "true"}
+
+    assert fetch_server_access(Odd()).allow_editing is None
