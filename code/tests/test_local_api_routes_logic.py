@@ -861,11 +861,12 @@ def test_action_needs_token(method, path, body, permission):
     _assert_problem(_full_env().call(method, path, body), 401)
 
 
+@pytest.mark.parametrize("status", [400, 403])
 @pytest.mark.parametrize("method,path,body,_permission", ACTIONS[:2])
-def test_server_rejection_422_and_unavailable_503(method, path, body, _permission):
+def test_server_rejection_422_and_unavailable_503(method, path, body, _permission, status):
     env = _full_env()
     token = env.login()
-    env.rooms.error = RestApiError("message too old", status=400)
+    env.rooms.error = RestApiError("message too old", status=status)
     _assert_problem(env.call(method, path, body, token=token), 422)
     env.rooms.error = RestApiError("boom", status=500)
     _assert_problem(env.call(method, path, body, token=token), 502)
@@ -873,13 +874,25 @@ def test_server_rejection_422_and_unavailable_503(method, path, body, _permissio
     _assert_problem(env.call(method, path, body, token=token), 503)
 
 
-def test_clean_server_rejection_422_and_unavailable_503():
+@pytest.mark.parametrize("status", [400, 403])
+def test_clean_server_rejection_422_and_unavailable_503(status):
     env = _full_env()
     token = env.login()
-    env.rooms.error = RestApiError("no permission", status=400)
+    env.rooms.error = RestApiError("no permission", status=status)
     _assert_problem(env.call("POST", CLEAN, {}, token=token), 422)
     env.rooms.error = RoomUnavailable("down")
     _assert_problem(env.call("POST", CLEAN, {}, token=token), 503)
+
+
+@pytest.mark.parametrize("method,path,body,_permission", ACTIONS)
+def test_network_failure_without_status_is_503(method, path, body, _permission):
+    env = _full_env()
+    token = env.login()
+    env.rooms.error = RestApiError("timed out", status=None)
+    response = env.call(method, path, body, token=token)
+    _assert_problem(response, 503)
+    if method == "POST" and path == CLEAN:
+        assert "may have been applied" in response.body["detail"]
 
 
 def test_rate_limiter_counts_edit_and_delete():
@@ -906,11 +919,11 @@ def test_clean_confirmed_whole_history(monkeypatch):
     assert response.status == 200
     assert response.body == {
         "roomId": "r1",
-        "oldest": "1970-01-01T00:00:00Z",
-        "latest": "2026-12-01T09:30:15Z",
+        "oldest": "1970-01-01T00:00:00.000Z",
+        "latest": "2026-12-01T09:30:15.000Z",
         "excludePinned": True,
     }
-    assert env.rooms.cleaned == [("r1", "1970-01-01T00:00:00Z", "2026-12-01T09:30:15Z", True)]
+    assert env.rooms.cleaned == [("r1", "1970-01-01T00:00:00.000Z", "2026-12-01T09:30:15.000Z", True)]
     request = env.clean_calls[0]
     assert (request.client_name, request.exclude_pinned, request.whole_history) == (
         "claude-code", True, True
@@ -928,8 +941,8 @@ def test_clean_request_carries_session_origin_and_range():
     response = env.call("POST", CLEAN, body, token=token)
     assert response.body == {
         "roomId": "r1",
-        "oldest": "2026-12-01T00:00:00Z",
-        "latest": "2026-12-04T23:00:00Z",
+        "oldest": "2026-12-01T00:00:00.000Z",
+        "latest": "2026-12-04T23:00:00.000Z",
         "excludePinned": False,
     }
     request = env.clean_calls[0]
@@ -966,6 +979,23 @@ def test_clean_flag_removed_while_popup_open_deletes_nothing():
 
     env.confirm = confirm
     _assert_problem(env.call("POST", CLEAN, {}, token=token), 403)
+    assert env.rooms.cleaned == []
+
+
+@pytest.mark.parametrize("expire", [False, True], ids=["revoked", "expired"])
+def test_clean_session_ended_while_popup_open_is_401_and_deletes_nothing(expire):
+    env = _full_env()
+    token = env.login()
+
+    def confirm(_request):
+        if expire:
+            env.clock.advance(hours=8)
+        else:
+            env.sessions.revoke(env.sessions.active()[0].session_id)
+        return "CONFIRMED"
+
+    env.confirm = confirm
+    _assert_problem(env.call("POST", CLEAN, {}, token=token), 401)
     assert env.rooms.cleaned == []
 
 
@@ -1007,7 +1037,9 @@ def test_second_concurrent_clean_409_and_first_unaffected():
     )
     thread.start()
     assert entered.wait(5)
-    _assert_problem(env.call("POST", CLEAN, {}, token=token), 409)
+    busy = env.call("POST", CLEAN, {}, token=token)
+    _assert_problem(busy, 409)
+    assert busy.body["detail"] == "Another clean is in progress."
     assert len(env.clean_calls) == 1 and env.rooms.cleaned == []
     release.set()
     thread.join(5)
@@ -1045,7 +1077,7 @@ _NOW = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
 
 
 def test_parse_clean_body_defaults_to_whole_history():
-    assert parse_clean_body({}, _NOW) == ("1970-01-01T00:00:00Z", "2026-12-01T10:00:00Z", True, True)
+    assert parse_clean_body({}, _NOW) == ("1970-01-01T00:00:00.000Z", "2026-12-01T10:00:00.000Z", True, True)
 
 
 @pytest.mark.parametrize(
@@ -1053,19 +1085,23 @@ def test_parse_clean_body_defaults_to_whole_history():
     [
         (
             {"oldest": "2026-11-01T00:00:00Z", "latest": "2026-11-02T00:00:00Z"},
-            ("2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z", True, False),
+            ("2026-11-01T00:00:00.000Z", "2026-11-02T00:00:00.000Z", True, False),
         ),
         (
             {"oldest": "2026-11-01T00:00:00Z"},
-            ("2026-11-01T00:00:00Z", "2026-12-01T10:00:00Z", True, False),
+            ("2026-11-01T00:00:00.000Z", "2026-12-01T10:00:00.000Z", True, False),
         ),
         (
             {"latest": "2026-11-02T00:00:00.500Z", "excludePinned": False},
-            ("1970-01-01T00:00:00Z", "2026-11-02T00:00:00Z", False, False),
+            ("1970-01-01T00:00:00.000Z", "2026-11-02T00:00:00.500Z", False, False),
+        ),
+        (
+            {"oldest": "2026-11-01T10:00:00.900Z"},
+            ("2026-11-01T10:00:00.900Z", "2026-12-01T10:00:00.000Z", True, False),
         ),
         (
             {"oldest": "2026-11-01T00:00:00Z", "latest": "2026-11-01T00:00:00Z"},
-            ("2026-11-01T00:00:00Z", "2026-11-01T00:00:00Z", True, False),
+            ("2026-11-01T00:00:00.000Z", "2026-11-01T00:00:00.000Z", True, False),
         ),
     ],
 )
@@ -1082,6 +1118,9 @@ def test_parse_clean_body_explicit(body, expected):
         ({"oldest": "2026-12-01"}, ["oldest"]),
         ({"oldest": "x", "latest": "y", "excludePinned": 1}, ["oldest", "latest", "excludePinned"]),
         ({"excludePinned": "no"}, ["excludePinned"]),
+        ({"oldest": "0001-01-01T00:00:00+01:00"}, ["oldest"]),
+        ({"latest": "9999-12-31T23:59:59-01:00"}, ["latest"]),
+        ({"oldest": "2027-01-01T00:00:00Z"}, ["oldest"]),
     ],
 )
 def test_parse_clean_body_invalid(body, fields):

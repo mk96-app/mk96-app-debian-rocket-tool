@@ -137,13 +137,15 @@ python3 -m pytest                        # corre los tests de lógica pura
   clientes; un test comprueba que todas las rutas aparecen.
   Editar (`PATCH .../messages/{messageId}`) vuelve a poner el prefijo de la sesión; borrar
   (`DELETE`) responde `204`. Limpiar (`POST .../messages:clean`) valida el cuerpo con
-  `parse_clean_body` (fechas ISO-8601 con zona; sin fechas = desde `1970-01-01T00:00:00Z`
-  hasta ahora; `excludePinned` por defecto `true`; errores → `400` sin ventana), admite una
+  `parse_clean_body` (fechas ISO-8601 con zona; sin fechas = desde `1970-01-01T00:00:00.000Z`
+  hasta ahora; las fechas se devuelven en UTC con milisegundos; un `oldest` futuro → `400`; `excludePinned` por defecto `true`; errores → `400` sin ventana), admite una
   sola limpieza pendiente (`409`), pide la confirmación con el callback `confirm_clean`
   (`CleanRequest` → `CONFIRMED`/`DENIED`/`TIMEOUT`; las dos últimas → `403` con ese código)
-  y vuelve a comprobar el permiso antes de llamar a Rocket.Chat. La respuesta no lleva número
+  y, tras la confirmación, vuelve a autenticar la petición (sesión revocada o caducada → `401`)
+  y a comprobar el permiso antes de llamar a Rocket.Chat. La respuesta no lleva número
   de mensajes borrados porque `rooms.cleanHistory` no lo devuelve. Los rechazos de
-  Rocket.Chat dan `422` y un servidor no disponible `503`, igual que al publicar.
+  Rocket.Chat (HTTP 400 o 403) dan `422`; un servidor no disponible o un fallo de red/timeout
+  dan `503` (en limpiar, el detalle avisa de que pudo aplicarse), igual que al publicar.
 - **`local_api_server.py`** — capa fina de E/S: HTTP/1.1 sobre el socket Unix
   `$XDG_RUNTIME_DIR/mk96-rocket-tool/api.sock` (carpeta `0700`, socket `0600`, sin alternativa
   si falta `XDG_RUNTIME_DIR`), detección de socket obsoleto, `SO_PEERCRED` para obtener la

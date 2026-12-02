@@ -447,7 +447,7 @@ def test_stop_local_api_closes_open_clean_dialog_and_wakes_the_request(recording
     application._stop_local_api()
     assert recording_clean_dialog.created[0].closed == 1
     assert application._pending_clean is None
-    assert pending.decided.is_set() and pending.result in ("DENIED", "TIMEOUT")
+    assert pending.decided.is_set() and pending.result == "TIMEOUT"
     # a late click on the closed popup confirms nothing
     recording_clean_dialog.created[0].on_done("CONFIRMED")
     assert pending.result != "CONFIRMED"

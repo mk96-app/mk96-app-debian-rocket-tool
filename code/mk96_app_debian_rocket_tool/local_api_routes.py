@@ -61,12 +61,13 @@ MESSAGE_ID_PARAM = "{messageId}"
 MESSAGE_PATH = f"/v1/rooms/{ROOM_ID_PARAM}/messages/{MESSAGE_ID_PARAM}"
 CLEAN_PATH = f"/v1/rooms/{ROOM_ID_PARAM}/messages:clean"
 CLEAN_CONFIRMED = "CONFIRMED"
-EPOCH_ISO = "1970-01-01T00:00:00Z"
+EPOCH_ISO = "1970-01-01T00:00:00.000Z"
 DECISION_ALLOWED = "ALLOWED"
 DECISION_DENIED = "DENIED"
 REFUSED_DECISIONS = (DECISION_DENIED, "TIMEOUT")
 CODE_NO_ROOMS = "NO_ROOMS"
-SERVER_REJECTED_STATUS = 400
+# Rocket.Chat answers 400 for a refused request and 403 for a missing permission.
+SERVER_REJECTED_STATUSES = (400, 403)
 
 # (method, path, auth, purpose). `GET /v1` is generated from this table.
 ROUTES: list[tuple[str, str, str, str]] = [
@@ -282,6 +283,12 @@ def _iso_utc(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _iso_utc_ms(moment: datetime) -> str:
+    """UTC with milliseconds, so a clean range is never widened by rounding."""
+    utc = moment.astimezone(timezone.utc)
+    return utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc.microsecond // 1000:03d}Z"
+
+
 def _json(status: int, body: dict | None, headers: dict | None = None) -> ApiResponse:
     all_headers = dict(headers or {})
     if body is not None:
@@ -394,9 +401,10 @@ def _parse_instant(value: object) -> datetime | None:
         return None
     try:
         moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
+        # Out-of-range dates only overflow once converted to UTC.
+        return moment.astimezone(timezone.utc) if moment.tzinfo is not None else None
+    except (ValueError, OverflowError):
         return None
-    return moment if moment.tzinfo is not None else None
 
 
 def parse_clean_body(body: dict, now: datetime) -> tuple[str, str, bool, bool]:
@@ -423,13 +431,14 @@ def parse_clean_body(body: dict, now: datetime) -> tuple[str, str, bool, bool]:
     if not isinstance(exclude_pinned, bool):
         invalid("excludePinned", "excludePinned must be true or false.")
     oldest, latest = instants["oldest"], instants["latest"]
-    if oldest is not None and latest is not None and oldest > latest:
-        invalid("oldest", "oldest must not be after latest.")
+    if oldest is not None and (latest is not None or "latest" not in body):
+        if oldest > (now if latest is None else latest):
+            invalid("oldest", "oldest must not be after latest (or in the future).")
     if errors:
         raise _Problem(400, "The clean request is not valid.", errors=errors)
     whole_history = "oldest" not in body and "latest" not in body
-    oldest_iso = EPOCH_ISO if oldest is None else _iso_utc(oldest)
-    latest_iso = _iso_utc(now if latest is None else latest)
+    oldest_iso = EPOCH_ISO if oldest is None else _iso_utc_ms(oldest)
+    latest_iso = _iso_utc_ms(now if latest is None else latest)
     return oldest_iso, latest_iso, exclude_pinned, whole_history
 
 
@@ -823,14 +832,21 @@ class LocalApiRoutes:
         logger.info("Local API session %s posted to room %s", session.session_id, room_id)
         return _json(201, {"id": result["id"], "ts": result["ts"], "text": posted_text})
 
-    def _call_room(self, call: Callable[[], object], rejection: str) -> object:
+    def _call_room(
+        self,
+        call: Callable[[], object],
+        rejection: str,
+        unavailable: str = "The room's server is not available.",
+    ) -> object:
         """Run a room-service call, mapping its failures to problems."""
         try:
             return call()
         except RoomUnavailable as err:
-            raise _Problem(503, "The room's server is not available.") from err
+            raise _Problem(503, unavailable) from err
         except RestApiError as err:
-            if err.status == SERVER_REJECTED_STATUS:
+            if err.status is None:  # network failure or timeout after connecting
+                raise _Problem(503, unavailable) from err
+            if err.status in SERVER_REJECTED_STATUSES:
                 raise _Problem(422, rejection) from err
             raise _Problem(502, "Rocket.Chat returned an error.") from err
 
@@ -873,7 +889,7 @@ class LocalApiRoutes:
         body = _parse_object(request.body) if request.body.strip() else {}
         oldest, latest, exclude_pinned, whole_history = parse_clean_body(body, utc_now())
         if not self._clean_pending.acquire(blocking=False):
-            raise _Problem(409, "Another clean is waiting for the owner's decision.")
+            raise _Problem(409, "Another clean is in progress.")
         try:
             decision = self._confirm_clean(
                 CleanRequest(
@@ -893,11 +909,18 @@ class LocalApiRoutes:
                 raise _Problem(403, "The owner did not confirm the clean.", code=decision)
             if decision != CLEAN_CONFIRMED:
                 raise ValueError(f"unknown clean decision {decision!r}")
-            # The owner may have changed the room's flags while the popup was open.
-            exposure = self._granted_room(session, room_id, PERMISSION_CLEAN)
+            # The session may have been revoked or expired, and the owner may have changed
+            # the room's flags, while the popup was open.
+            fresh = self._authenticate(request)
+            if fresh.session_id != session.session_id:
+                raise _Problem(
+                    401, "Missing, invalid or expired token.", headers={"www-authenticate": "Bearer"}
+                )
+            exposure = self._granted_room(fresh, room_id, PERMISSION_CLEAN)
             self._call_room(
                 lambda: self._rooms.clean(exposure, oldest, latest, exclude_pinned),
                 "Rocket.Chat rejected the clean.",
+                "The room's server is not available; the clean may have been applied.",
             )
         finally:
             self._clean_pending.release()

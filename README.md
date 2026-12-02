@@ -362,16 +362,19 @@ curl --unix-socket "$S" -X POST http://local/v1/rooms/<roomId>/messages:clean \
   tuyos, y **no se puede deshacer**.
 - Los mensajes **fijados se conservan** salvo que envíes `"excludePinned": false`.
 - Sin fechas se vacía **todo el historial**. `oldest` y `latest` son fechas ISO-8601 con zona
-  horaria (p. ej. `2026-12-01T10:00:00Z`); con una sola, el otro extremo queda abierto. Una
-  fecha sin zona, un `oldest` posterior a `latest` o un `excludePinned` que no sea
-  `true`/`false` responden `400` (con `errors` por campo) sin abrir la ventana.
+  horaria (p. ej. `2026-12-01T10:00:00.500Z`); con una sola, el otro extremo queda abierto. La
+  respuesta devuelve las fechas en UTC con milisegundos, sin redondear. Una fecha sin zona o
+  fuera de rango, un `oldest` posterior a `latest` (o futuro, si no das `latest`) o un
+  `excludePinned` que no sea `true`/`false` responden `400` (con `errors` por campo) sin abrir
+  la ventana.
 - Solo puede haber **una limpieza pendiente a la vez**: otra petición mientras la ventana está
   abierta responde `409` y no afecta a la primera.
 - La respuesta **no dice cuántos mensajes se borraron**: Rocket.Chat no lo informa.
 - Tu usuario de Rocket.Chat necesita el permiso del servidor **`clean-channel-history`** para
   limpiar (y los habituales para editar y borrar mensajes); si Rocket.Chat rechaza la acción
   (sin permiso, mensaje de otra sala, tiempo de edición pasado...) la API responde `422`.
-  Si el servidor no está conectado o rechaza tus credenciales, `503`.
+  Si el servidor no está conectado, la conexión falla o se agota el tiempo, `503` (en limpiar,
+  el detalle avisa de que la limpieza pudo aplicarse).
 
 ### Límites
 
