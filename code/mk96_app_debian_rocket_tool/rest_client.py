@@ -202,15 +202,12 @@ class RestClient:
 
     def get_public_settings(self, ids: list[str]) -> dict[str, object]:
         """Values of the given public settings (GET settings.public). The endpoint is
-        paginated, so the ids are requested with a `_id $in` query; only requested ids
-        that appear in the answer are returned."""
+        paginated and ignores `query`, so the ids are requested as a comma-separated `_id`
+        filter; only requested ids that appear in the answer are returned."""
         wanted = list(ids)
         if not wanted:
             return {}
-        params = {
-            "query": json.dumps({"_id": {"$in": wanted}}),
-            "count": len(wanted),
-        }
+        params = {"_id": ",".join(wanted)}
         response = self._request("GET", "settings.public", params=params)
         return {
             item["_id"]: item.get("value")

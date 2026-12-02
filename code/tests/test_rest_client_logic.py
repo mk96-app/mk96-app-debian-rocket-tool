@@ -467,7 +467,6 @@ def test_list_permission_roles_maps_update(monkeypatch):
 
 
 def test_get_public_settings_queries_ids_and_filters(monkeypatch):
-    import json
     client, calls = _capturing_client(monkeypatch, {"settings": [
         {"_id": "Message_AllowEditing", "value": True},
         {"_id": "Other", "value": 1},
@@ -476,7 +475,4 @@ def test_get_public_settings_queries_ids_and_filters(monkeypatch):
     assert result == {"Message_AllowEditing": True}
     method, path, params, _ = calls[0]
     assert (method, path) == ("GET", "settings.public")
-    assert json.loads(params["query"]) == {
-        "_id": {"$in": ["Message_AllowEditing", "Message_AllowDeleting"]}
-    }
-    assert params["count"] == 2
+    assert params == {"_id": "Message_AllowEditing,Message_AllowDeleting"}
