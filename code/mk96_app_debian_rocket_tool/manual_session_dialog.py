@@ -23,7 +23,11 @@ from mk96_app_debian_rocket_tool.api_approval_dialog import (
     selected_options,
     selection_from_checks,
 )
-from mk96_app_debian_rocket_tool.config import API_READ_LIMIT_OPTIONS, API_TTL_HOURS_OPTIONS
+from mk96_app_debian_rocket_tool.config import (
+    API_READ_LIMIT_OPTIONS,
+    API_TTL_HOURS_OPTIONS,
+    describe_ttl,
+)
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     Grant,
     SessionOptions,
@@ -87,7 +91,7 @@ class NewSessionDialog(Gtk.Dialog):
         options = Gtk.Grid(column_spacing=12, row_spacing=4)
         self._prefix_combo = build_prefix_combo(self._templates, default_template_id)
         self._ttl_combo = build_number_combo(
-            API_TTL_HOURS_OPTIONS, default_ttl_hours, lambda hours: f"{hours} h"
+            API_TTL_HOURS_OPTIONS, default_ttl_hours, describe_ttl
         )
         self._read_combo = build_number_combo(
             API_READ_LIMIT_OPTIONS, default_max_read, lambda n: f"{n} mensajes"

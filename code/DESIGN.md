@@ -113,7 +113,7 @@ python3 -m pytest                        # corre los tests de lógica pura
   sonido, enlace y notas. La validación está en `validate_meeting_form` (pura).
 - **`local_api_sessions.py`** — lógica pura de la API local (sin E/S ni GTK, testeada):
   creación de tokens (`secrets.token_urlsafe(32)`, solo se guarda el SHA-256, comparado con
-  `hmac.compare_digest`), caducidad, permisos intersectados con la config en cada petición,
+  `hmac.compare_digest`), caducidad (`expires_at` es `None` en las sesiones sin caducidad, que nunca expiran ni se podan), permisos intersectados con la config en cada petición,
   limitación de inicios de sesión (uno pendiente; 3 denegaciones/caducidades en 10 min
   bloquean los inicios 10 min) y limitador de 120 acciones/min por sesión (publicar, editar y
   borrar comparten el mismo cupo). Permisos por sala, en este orden: `READ`, `POST`, `EDIT`,
@@ -205,7 +205,7 @@ python3 -m pytest                        # corre los tests de lógica pura
 - **Config no sensible**: `~/.config/mk96-app-debian-rocket-tool/config.yaml`.
 - **Reuniones**: `reuniones` en el mismo `config.yaml` -sin credenciales, así que no
   pasa por Secret Service.
-- **API local**: `api_local` en el mismo `config.yaml` (`activa`, `ttl_horas`,
+- **API local**: `api_local` en el mismo `config.yaml` (`activa`, `ttl_horas` (1, 4, 8, 24, 168, 720, 2160, 8760 horas o `0` = sin caducidad, constante `NO_EXPIRY` de `config.py`; otro valor carga como 8; `describe_ttl` da la etiqueta),
   `max_mensajes_lectura`, `plantillas` (`id`, `nombre`, `texto`), `plantilla_defecto`,
   `salas` con `leer`/`publicar`/`editar`/`borrar`/`limpiar`, booleanos estrictos; los tres
   últimos son `false` por defecto y una config antigua que no los tiene carga con ellos a

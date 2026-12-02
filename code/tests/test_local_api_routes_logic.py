@@ -27,6 +27,7 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     SessionOptions,
     SessionStore,
 )
+from mk96_app_debian_rocket_tool.config import NO_EXPIRY
 from mk96_app_debian_rocket_tool.rest_client import RestApiError
 
 START = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
@@ -180,7 +181,7 @@ def test_root_describes_every_route():
     assert "READ" in text and "POST" in text
     assert "marker" not in response.body and "viaApi" not in text
     limits = response.body["limits"]
-    assert limits["ttlHoursOptions"] == [1, 4, 8, 24]
+    assert limits["ttlHoursOptions"] == [1, 4, 8, 24, 168, 720, 2160, 8760]
     assert limits["pageSizeMaxOptions"] == [100, 500, 1000]
     assert limits["pageSizeDefault"] == 100
     assert "sessionTtlHours" not in limits and "pageSizeMax" not in limits
@@ -224,6 +225,48 @@ def test_login_response_reports_session_options():
     assert (body["ttlHours"], body["pageSizeMax"], body["prefix"]) == (4, 500, "[bot] ")
     current = env.call("GET", "/v1/sessions/current", token=body["token"]).body
     assert (current["ttlHours"], current["pageSizeMax"], current["prefix"]) == (4, 500, "[bot] ")
+
+
+def test_login_no_expiry_requested():
+    env = Env()
+    body = {"clientName": "x", "noExpiry": True}
+    assert env.call("POST", "/v1/sessions", body).status == 201
+    assert env.approval_calls[0].requested == SessionRequestOptions(
+        None, None, None, None, False, no_expiry=True
+    )
+
+
+def test_login_no_expiry_session_reports_nulls():
+    env = Env(approval=_allow(_options(ttl_hours=NO_EXPIRY)))
+    body = env.call("POST", "/v1/sessions", {"clientName": "x"}).body
+    assert (body["ttlHours"], body["expiresAt"]) == (None, None)
+    current = env.call("GET", "/v1/sessions/current", token=body["token"]).body
+    assert (current["ttlHours"], current["expiresAt"]) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "extra, field",
+    [
+        ({"noExpiry": True, "ttlHours": 4}, "noExpiry"),
+        ({"noExpiry": "yes"}, "noExpiry"),
+        ({"noExpiry": 1}, "noExpiry"),
+        ({"noExpiry": None}, "noExpiry"),
+        ({"ttlHours": 0}, "ttlHours"),
+    ],
+)
+def test_login_bad_no_expiry_bodies(extra, field):
+    env = Env()
+    response = env.call("POST", "/v1/sessions", {"clientName": "x", **extra})
+    _assert_problem(response, 400)
+    assert [error["field"] for error in response.body["errors"]] == [field]
+    assert env.approval_calls == []
+
+
+def test_login_no_expiry_false_is_not_a_request():
+    env = Env()
+    body = {"clientName": "x", "noExpiry": False, "ttlHours": 4}
+    assert env.call("POST", "/v1/sessions", body).status == 201
+    assert env.approval_calls[0].requested.no_expiry is False
 
 
 def test_login_without_template_reports_null_prefix():

@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from mk96_app_debian_rocket_tool.config import NO_EXPIRY
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     MANUAL_PROGRAM,
     PERMISSION_CONFIG_KEYS,
@@ -47,7 +48,7 @@ def _create(store, ttl_hours=8):
     )
 
 
-@pytest.mark.parametrize("ttl_hours, max_read", [(2, 500), (8, 50), (0, 100), (8, 2000)])
+@pytest.mark.parametrize("ttl_hours, max_read", [(2, 500), (8, 50), (-1, 100), (8, 2000)])
 def test_session_options_reject_values_outside_options(ttl_hours, max_read):
     with pytest.raises(ValueError):
         SessionOptions(ttl_hours=ttl_hours, max_read=max_read, prefix_template=None)
@@ -80,6 +81,17 @@ def test_expired_session_is_removed_and_prune_reports_removal():
     assert store.authenticate(token) is None
     assert store.prune_expired() is True
     assert store.active() == []
+
+
+def test_no_expiry_session_never_expires():
+    clock = FakeClock()
+    store = _store(clock)
+    session, token = _create(store, ttl_hours=NO_EXPIRY)
+    assert session.expires_at is None
+    clock.advance(days=365 * 50)
+    assert store.authenticate(token) is session
+    assert store.prune_expired() is False
+    assert store.active() == [session]
 
 
 def test_revoke_and_revoke_all():

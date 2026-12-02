@@ -23,8 +23,26 @@ from mk96_app_debian_rocket_tool.quiet_hours import default_quiet_config, normal
 CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "mk96-app-debian-rocket-tool")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.yaml")
 
-API_TTL_HOURS_OPTIONS = (1, 4, 8, 24)
+NO_EXPIRY = 0  # ttl_horas / ttlHours value of a session that never expires
+API_TTL_HOURS_OPTIONS = (1, 4, 8, 24, 168, 720, 2160, 8760, NO_EXPIRY)
+# What a client may ask in `ttlHours`; no expiry is requested with `noExpiry` instead.
+API_REQUESTABLE_TTL_HOURS = tuple(hours for hours in API_TTL_HOURS_OPTIONS if hours != NO_EXPIRY)
+_TTL_LABELS = {
+    24: "1 día",
+    168: "1 semana",
+    720: "1 mes",
+    2160: "1 trimestre",
+    8760: "1 año",
+    NO_EXPIRY: "Sin caducidad",
+}
 API_DEFAULT_TTL_HOURS = 8
+
+
+def describe_ttl(hours: int) -> str:
+    """Label of a session duration: `4 h`, `1 semana`, ..., `Sin caducidad`."""
+    return _TTL_LABELS.get(hours, f"{hours} h")
+
+
 API_READ_LIMIT_OPTIONS = (100, 500, 1000)
 API_DEFAULT_READ_LIMIT = 500
 API_DEFAULT_ROOM_TYPE = "c"

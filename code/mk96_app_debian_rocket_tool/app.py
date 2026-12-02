@@ -833,7 +833,8 @@ class Application:
     def _refresh_api_sessions(self) -> None:
         """Pushes the active sessions to the tray submenu and the settings tab."""
         sessions = self._api_sessions.active() if self._api_sessions is not None else []
-        sessions.sort(key=lambda session: session.expires_at)
+        # Never-expiring sessions go last.
+        sessions.sort(key=lambda session: (session.expires_at is None, session.expires_at or utc_now()))
         now = utc_now()
         exposures_by_id = {e["id"]: e for e in self._config["api_local"]["salas"]}
         home = os.path.expanduser("~")

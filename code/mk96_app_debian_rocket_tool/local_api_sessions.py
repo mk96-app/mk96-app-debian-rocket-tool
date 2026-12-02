@@ -22,6 +22,7 @@ from mk96_app_debian_rocket_tool.config import (
     API_PERMISSION_KEYS,
     API_READ_LIMIT_OPTIONS,
     API_TTL_HOURS_OPTIONS,
+    NO_EXPIRY,
 )
 
 logger = logging.getLogger(__name__)
@@ -115,10 +116,14 @@ class Session:
     cwd: str | None  # working folder of the client when it logged in; None if unreadable
     pid: int
     token_hash: str
-    expires_at: datetime
+    expires_at: datetime | None  # None: never expires
     grants: dict[str, Grant]
     options: SessionOptions
     is_manual: bool = False  # created by the owner in the app, so its token is kept
+
+
+def _is_expired(session: Session, now: datetime) -> bool:
+    return session.expires_at is not None and session.expires_at <= now
 
 
 class SessionStore:
@@ -153,7 +158,11 @@ class SessionStore:
             cwd=cwd,
             pid=pid,
             token_hash=_hash_token(token),
-            expires_at=self._clock() + timedelta(hours=options.ttl_hours),
+            expires_at=(
+                None
+                if options.ttl_hours == NO_EXPIRY
+                else self._clock() + timedelta(hours=options.ttl_hours)
+            ),
             grants=dict(grants),
             options=options,
             is_manual=keep_token,
@@ -174,7 +183,7 @@ class SessionStore:
                     found = session
             if found is None:
                 return None
-            if found.expires_at <= now:
+            if _is_expired(found, now):
                 self._drop(found.session_id)
                 return None
             return found
@@ -191,7 +200,7 @@ class SessionStore:
             if session is None:
                 self._kept_tokens.pop(session_id, None)
                 return None
-            if session.expires_at <= self._clock():
+            if _is_expired(session, self._clock()):
                 self._drop(session_id)
                 return None
             return self._kept_tokens.get(session_id)
@@ -208,7 +217,7 @@ class SessionStore:
     def prune_expired(self) -> bool:
         now = self._clock()
         with self._lock:
-            expired = [sid for sid, s in self._sessions.items() if s.expires_at <= now]
+            expired = [sid for sid, s in self._sessions.items() if _is_expired(s, now)]
             for sid in expired:
                 self._drop(sid)
         return bool(expired)

@@ -72,6 +72,14 @@ def test_describe_session_other_day_includes_date():
     assert second.endswith(f"caduca {expires:%d/%m} 08:05")
 
 
+def test_session_row_without_expiry():
+    session = _session({"e1": Grant("e1", frozenset({"READ"}))})
+    session.expires_at = None
+    _first, second = describe_session(session, EXPOSURES, "/home/u", NOW)
+    assert second.endswith(" · sin caducidad")
+    assert describe_session_short("claude-code", None, NOW) == "claude-code · sin caducidad"
+
+
 @pytest.mark.parametrize("case", ["today", "other_day"])
 def test_describe_session_short(case):
     if case == "today":

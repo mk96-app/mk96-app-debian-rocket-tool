@@ -20,7 +20,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from mk96_app_debian_rocket_tool.config import (
     API_READ_LIMIT_OPTIONS,
-    API_TTL_HOURS_OPTIONS,
+    API_REQUESTABLE_TTL_HOURS,
+    NO_EXPIRY,
     all_templates,
     is_builtin_template,
 )
@@ -194,6 +195,7 @@ class SessionRequestOptions:
     permissions: frozenset[str] | None
     template_id: str | None
     template_requested: bool
+    no_expiry: bool = False  # `noExpiry: true`: ask for a session that never expires
 
 
 NOTHING_REQUESTED = SessionRequestOptions(None, None, None, None, False)
@@ -273,13 +275,15 @@ def _session_options(session: Session) -> dict:
     """Session JSON fields with the options the owner chose for it."""
     template = session.options.prefix_template
     return {
-        "ttlHours": session.options.ttl_hours,
+        "ttlHours": None if session.options.ttl_hours == NO_EXPIRY else session.options.ttl_hours,
         "pageSizeMax": session.options.max_read,
         "prefix": None if template is None else render_prefix(template, session.client_name),
     }
 
 
-def _iso_utc(moment: datetime) -> str:
+def _iso_utc(moment: datetime | None) -> str | None:
+    if moment is None:
+        return None
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -357,8 +361,13 @@ def parse_requested_options(body: dict, settings: dict) -> SessionRequestOptions
         errors.append({"field": field, "message": message})
 
     ttl_hours = body.get("ttlHours")
-    if "ttlHours" in body and not _is_option(ttl_hours, API_TTL_HOURS_OPTIONS):
-        invalid("ttlHours", f"ttlHours must be one of {list(API_TTL_HOURS_OPTIONS)}.")
+    no_expiry = body.get("noExpiry", False)
+    if not isinstance(no_expiry, bool):
+        invalid("noExpiry", "noExpiry must be true or false.")
+    elif no_expiry and "ttlHours" in body:
+        invalid("noExpiry", "noExpiry cannot be combined with ttlHours.")
+    elif "ttlHours" in body and not _is_option(ttl_hours, API_REQUESTABLE_TTL_HOURS):
+        invalid("ttlHours", f"ttlHours must be one of {list(API_REQUESTABLE_TTL_HOURS)}.")
     max_read = body.get("pageSizeMax")
     if "pageSizeMax" in body and not _is_option(max_read, API_READ_LIMIT_OPTIONS):
         invalid("pageSizeMax", f"pageSizeMax must be one of {list(API_READ_LIMIT_OPTIONS)}.")
@@ -392,6 +401,7 @@ def parse_requested_options(body: dict, settings: dict) -> SessionRequestOptions
         permissions=permissions,
         template_id=template_id,
         template_requested=template_requested,
+        no_expiry=no_expiry,
     )
 
 
@@ -602,7 +612,12 @@ class LocalApiRoutes:
                 "loginBody": {
                     "clientName": "Required. Name shown to the owner.",
                     "ttlHours": (
-                        f"Optional. Requested duration, one of {list(API_TTL_HOURS_OPTIONS)}."
+                        "Optional. Requested duration in hours, one of "
+                        f"{list(API_REQUESTABLE_TTL_HOURS)}."
+                    ),
+                    "noExpiry": (
+                        "Optional. true requests a session that never expires (cannot be "
+                        "combined with ttlHours; false is the same as omitting it)."
                     ),
                     "pageSizeMax": (
                         "Optional. Requested read limit, one of "
@@ -621,7 +636,7 @@ class LocalApiRoutes:
                         "the last word and may change any of them. Missing fields use the "
                         "owner's defaults. An invalid value answers 400 with "
                         "errors: [{field, message}]; an explicit null is invalid for ttlHours, "
-                        "pageSizeMax and permissions (omit the field instead); only "
+                        "noExpiry, pageSizeMax and permissions (omit the field instead); only "
                         "prefixTemplateId accepts null."
                     ),
                 },
@@ -645,10 +660,11 @@ class LocalApiRoutes:
                     "prefix prepended to every posted text are chosen by the owner per "
                     "session in the approval popup (a client may request them, see "
                     "loginBody) and reported in the session (login response and "
-                    "GET /v1/sessions/current); prefix is null when none."
+                    "GET /v1/sessions/current); prefix is null when none. A session the owner made "
+                    "never-expiring answers ttlHours: null and expiresAt: null."
                 ),
                 "limits": {
-                    "ttlHoursOptions": list(API_TTL_HOURS_OPTIONS),
+                    "ttlHoursOptions": list(API_REQUESTABLE_TTL_HOURS),
                     "pageSizeMaxOptions": list(API_READ_LIMIT_OPTIONS),
                     "pageSizeDefault": DEFAULT_PAGE_SIZE,
                     "postsPerMinutePerSession": POST_LIMIT_PER_WINDOW,

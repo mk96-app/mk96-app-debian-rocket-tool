@@ -15,7 +15,12 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk, Pango
 
-from mk96_app_debian_rocket_tool.config import API_READ_LIMIT_OPTIONS, API_TTL_HOURS_OPTIONS
+from mk96_app_debian_rocket_tool.config import (
+    API_READ_LIMIT_OPTIONS,
+    API_TTL_HOURS_OPTIONS,
+    NO_EXPIRY,
+    describe_ttl,
+)
 from mk96_app_debian_rocket_tool.local_api_routes import ApprovalRequest, SessionRequestOptions
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     PERMISSION_CLEAN,
@@ -80,6 +85,8 @@ def initial_selection(
     every allowed permission starts ticked. A requested template that is no longer in
     `template_ids` (deleted after the login was validated) falls back to the default."""
     perms = requested.permissions
+    ttl_requested = requested.no_expiry or requested.ttl_hours is not None
+    ttl_hours = NO_EXPIRY if requested.no_expiry else requested.ttl_hours
     checks = {}
     for exposure in exposures:
         allowed = exposure_permissions(exposure)
@@ -90,11 +97,11 @@ def initial_selection(
     return {
         "checks": checks,
         "template_id": requested.template_id if template_flag else defaults["template_id"],
-        "ttl_hours": defaults["ttl_hours"] if requested.ttl_hours is None else requested.ttl_hours,
+        "ttl_hours": defaults["ttl_hours"] if ttl_hours is None else ttl_hours,
         "max_read": defaults["max_read"] if requested.max_read is None else requested.max_read,
         "requested": {
             "template": template_flag,
-            "ttl_hours": requested.ttl_hours is not None,
+            "ttl_hours": ttl_requested,
             "max_read": requested.max_read is not None,
             "permissions": perms is not None,
         },
@@ -304,7 +311,7 @@ class ApprovalDialog(Gtk.Dialog):
         options = Gtk.Grid(column_spacing=12, row_spacing=4)
         self._prefix_combo = build_prefix_combo(self._templates, initial["template_id"])
         self._ttl_combo = build_number_combo(
-            API_TTL_HOURS_OPTIONS, initial["ttl_hours"], lambda hours: f"{hours} h"
+            API_TTL_HOURS_OPTIONS, initial["ttl_hours"], describe_ttl
         )
         self._read_combo = build_number_combo(
             API_READ_LIMIT_OPTIONS, initial["max_read"], lambda n: f"{n} mensajes"

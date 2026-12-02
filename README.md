@@ -183,8 +183,8 @@ si lo permites, editen, borren o vacíen mensajes, siempre con tu aprobación. V
 ### Activarla
 
 1. Abre **Configuración...** y ve a la pestaña **API local**.
-2. Activa la API y elige los valores **por defecto** de la duración de las sesiones (1, 4, 8
-   o 24 h; por defecto 8 h) y del máximo de mensajes por lectura (100, 500 o 1000; por
+2. Activa la API y elige los valores **por defecto** de la duración de las sesiones (1 h, 4 h, 8 h, 1 día,
+   1 semana, 1 mes, 1 trimestre, 1 año o sin caducidad; por defecto 8 h) y del máximo de mensajes por lectura (100, 500 o 1000; por
    defecto 500). Cada sesión puede cambiarlos en la ventana de aprobación.
 3. Define las **plantillas de prefijo** (tabla con un botón de opción para la plantilla por
    defecto; ver más abajo).
@@ -261,7 +261,8 @@ permitir. Si falta un campo, se usa el valor por defecto de la pestaña **API lo
 
 | Campo | Valores | Qué pide |
 |---|---|---|
-| `ttlHours` | `1`, `4`, `8` o `24` (número entero) | Duración de la sesión |
+| `ttlHours` | `1`, `4`, `8`, `24`, `168`, `720`, `2160` o `8760` horas (número entero; nunca `0`) | Duración de la sesión |
+| `noExpiry` | `true` (`false` = como omitirlo; no se combina con `ttlHours`) | Sesión sin caducidad |
 | `pageSizeMax` | `100`, `500` o `1000` (número entero) | Lectura máxima de la sesión |
 | `permissions` | Lista con `"READ"`, `"POST"`, `"EDIT"`, `"DELETE"` y/o `"CLEAN"`; `[]` = ninguno | Permisos marcados al inicio en **todas** las salas expuestas (nunca más de lo que permite cada sala) |
 | `prefixTemplateId` | Id de `GET /v1/prefix-templates`, o `null` = sin prefijo | Plantilla de prefijo |
@@ -269,7 +270,7 @@ permitir. Si falta un campo, se usa el valor por defecto de la pestaña **API lo
 Un valor no válido (fuera de las opciones, tipo incorrecto, `true` como número, permiso
 desconocido o id de plantilla que no existe) responde `400` sin abrir la ventana; el cuerpo
 `problem+json` incluye `errors: [{"field": ..., "message": ...}]` con cada campo erróneo.
-Un `null` explícito en `ttlHours`, `pageSizeMax` o `permissions` también es un `400` (omite
+Un `null` explícito en `ttlHours`, `noExpiry`, `pageSizeMax` o `permissions` también es un `400` (omite
 el campo para usar el valor por defecto); solo `prefixTemplateId: null` es válido (= sin prefijo).
 No se pueden pedir salas concretas.
 
@@ -303,7 +304,7 @@ id antiguo da `400`.
   muestra las salas expuestas; puedes reducir sus permisos (Leer, Publicar, Editar, Borrar,
   Limpiar) antes de permitir. Una sesión nunca recibe más de lo que permiten los ajustes, y
   los cambios en los ajustes se aplican a las sesiones abiertas.
-- En la misma ventana eliges, **para esa sesión**, el prefijo, la duración (1 / 4 / 8 / 24 h)
+- En la misma ventana eliges, **para esa sesión**, el prefijo, la duración (de 1 h a 1 año, o sin caducidad)
   y la lectura máxima (100 / 500 / 1000). Aparecen preseleccionados los que pidió el cliente
   (ver arriba) o, si no pidió nada, los de la pestaña.
 - **Plantillas de prefijo**: en la pestaña **API local** una tabla lista las plantillas
@@ -380,7 +381,7 @@ curl --unix-socket "$S" -X POST http://local/v1/rooms/<roomId>/messages:clean \
 
 | Qué | Límite |
 |---|---|
-| Duración de la sesión | 1 / 4 / 8 / 24 h, elegida por sesión en la ventana de aprobación (por defecto la de la pestaña, 8 h); sin renovación, hay que volver a iniciar sesión |
+| Duración de la sesión | 1 h, 4 h, 8 h, 1 día, 1 semana, 1 mes, 1 trimestre, 1 año o sin caducidad, elegida por sesión en la ventana de aprobación (por defecto la de la pestaña, 8 h); sin renovación, hay que volver a iniciar sesión |
 | Mensajes por lectura | `pageSize` por defecto 100; máximo de la sesión (`pageSizeMax`) 100 / 500 / 1000, elegido por sesión (por defecto el de la pestaña, 500) |
 | Publicaciones, ediciones y borrados | 120 en total por minuto y sesión (`429`) |
 | Limpiezas | una pendiente de confirmación a la vez (`409`); cancelación automática a los 60 s |
@@ -390,9 +391,9 @@ curl --unix-socket "$S" -X POST http://local/v1/rooms/<roomId>/messages:clean \
 ### Campos de la sesión
 
 `POST /v1/sessions` y `GET /v1/sessions/current` devuelven, además de `sessionId`,
-`expiresAt` y `rooms`: `ttlHours` (duración elegida), `pageSizeMax` (máximo de `pageSize`
+`expiresAt` y `rooms`: `ttlHours` (duración elegida; `null` si no caduca, y entonces `expiresAt` también es `null`), `pageSizeMax` (máximo de `pageSize`
 de la sesión) y `prefix` (texto ya con el nombre del cliente, o `null` sin prefijo).
-`GET /v1` lista las opciones posibles en `ttlHoursOptions` y `pageSizeMaxOptions`.
+`GET /v1` lista las opciones posibles en `ttlHoursOptions` (las ocho duraciones; `noExpiry` se documenta aparte en `loginBody`) y `pageSizeMaxOptions`.
 
 ### Notas de seguridad
 

@@ -21,6 +21,7 @@ from mk96_app_debian_rocket_tool.api_approval_dialog import (
 from mk96_app_debian_rocket_tool.config import (
     API_READ_LIMIT_OPTIONS,
     API_TTL_HOURS_OPTIONS,
+    describe_ttl,
     add_exposure,
     add_template,
     all_templates,
@@ -48,8 +49,11 @@ STATUS_CONNECTED = "conectado"
 STATUS_ERROR_MARKUP = '<span foreground="#c01c28">{}</span>'
 
 
-def _expiry_text(expires_at: datetime, now: datetime) -> str:
-    """`caduca HH:MM` in local time, with the date `dd/mm` when the expiry is not today."""
+def _expiry_text(expires_at: datetime | None, now: datetime) -> str:
+    """`caduca HH:MM` in local time, with the date `dd/mm` when the expiry is not today;
+    `sin caducidad` for a session that never expires."""
+    if expires_at is None:
+        return "sin caducidad"
     expires_local = expires_at.astimezone()
     if expires_local.date() == now.astimezone().date():
         when = f"{expires_local:%H:%M}"
@@ -87,7 +91,7 @@ def describe_session(
     return first, second
 
 
-def describe_session_short(client_name: str, expires_at: datetime, now: datetime) -> str:
+def describe_session_short(client_name: str, expires_at: datetime | None, now: datetime) -> str:
     """Tray label: `client · caduca HH:MM`, same expiry rules as describe_session."""
     return SESSION_FIELD_SEPARATOR.join((client_name, _expiry_text(expires_at, now)))
 
@@ -388,7 +392,7 @@ class LocalApiWindow(Gtk.Box):
 
         grid.attach(Gtk.Label(label="Duración por defecto:", xalign=0), 0, 1, 1, 1)
         ttl_combo = self._make_option_combo(
-            API_TTL_HOURS_OPTIONS, api["ttl_horas"], lambda hours: f"{hours} h", "ttl_horas"
+            API_TTL_HOURS_OPTIONS, api["ttl_horas"], describe_ttl, "ttl_horas"
         )
         grid.attach(ttl_combo, 1, 1, 1, 1)
 

@@ -15,6 +15,9 @@ from mk96_app_debian_rocket_tool.config import (
     get_active_servers,
     is_builtin_template,
     normalize_api_local,
+    API_TTL_HOURS_OPTIONS,
+    NO_EXPIRY,
+    describe_ttl,
     normalize_rule,
     normalize_server,
     parse_config,
@@ -314,6 +317,20 @@ def test_normalize_api_local_invalid_values_fall_back_to_defaults(raw):
 @pytest.mark.parametrize("ttl", [1, 24])
 def test_normalize_api_local_keeps_valid_ttl(ttl):
     assert normalize_api_local({"ttl_horas": ttl})["ttl_horas"] == ttl
+
+
+def test_ttl_options_and_labels():
+    assert API_TTL_HOURS_OPTIONS == (1, 4, 8, 24, 168, 720, 2160, 8760, NO_EXPIRY)
+    assert NO_EXPIRY == 0
+    assert [describe_ttl(hours) for hours in API_TTL_HOURS_OPTIONS] == [
+        "1 h", "4 h", "8 h", "1 día", "1 semana", "1 mes", "1 trimestre", "1 año",
+        "Sin caducidad",
+    ]
+
+
+@pytest.mark.parametrize("stored, expected", [(24, 24), (0, 0), (8760, 8760), (5, 8), ("x", 8)])
+def test_old_ttl_values_load(stored, expected):
+    assert normalize_api_local({"ttl_horas": stored})["ttl_horas"] == expected
 
 
 def test_add_exposure_is_idempotent_per_room():

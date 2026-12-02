@@ -6,6 +6,7 @@ from mk96_app_debian_rocket_tool.api_approval_dialog import (
     options_from_selection,
     short_path,
 )
+from mk96_app_debian_rocket_tool.config import NO_EXPIRY
 from mk96_app_debian_rocket_tool.local_api_routes import SessionRequestOptions
 from mk96_app_debian_rocket_tool.local_api_sessions import Grant
 
@@ -168,6 +169,13 @@ def test_initial_selection_requested_values_replace_defaults_and_are_flagged():
         "max_read": True,
         "permissions": False,
     }
+
+
+def test_initial_selection_requested_no_expiry_is_preselected_and_flagged():
+    requested = SessionRequestOptions(None, None, None, None, False, no_expiry=True)
+    result = _initial([_exposure("a", True, True)], requested)
+    assert result["ttl_hours"] == NO_EXPIRY
+    assert result["requested"]["ttl_hours"] is True
 
 
 def test_initial_selection_requested_no_prefix_is_flagged():
