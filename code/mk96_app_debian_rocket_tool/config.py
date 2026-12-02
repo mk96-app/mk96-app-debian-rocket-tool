@@ -162,7 +162,9 @@ def normalize_api_local(raw: dict | None) -> dict:
             default_id = None
     return {
         "activa": raw.get("activa") is True,
-        "ttl_horas": ttl if ttl in API_TTL_HOURS_OPTIONS else API_DEFAULT_TTL_HOURS,
+        "ttl_horas": ttl
+        if not isinstance(ttl, bool) and ttl in API_TTL_HOURS_OPTIONS
+        else API_DEFAULT_TTL_HOURS,
         "max_mensajes_lectura": (
             limit if limit in API_READ_LIMIT_OPTIONS else API_DEFAULT_READ_LIMIT
         ),

@@ -408,7 +408,7 @@ curl --unix-socket "$S" -X POST http://local/v1/rooms/<roomId>/messages:clean \
 
 | Qué | Límite |
 |---|---|
-| Duración de la sesión | 1 h, 4 h, 8 h, 1 día, 1 semana, 1 mes, 1 trimestre, 1 año o sin caducidad, elegida por sesión en la ventana de aprobación (por defecto la de la pestaña, 8 h); sin renovación, hay que volver a iniciar sesión |
+| Duración de la sesión | 1 h, 4 h, 8 h, 1 día, 1 semana, 1 mes, 1 trimestre, 1 año o sin caducidad, elegida por sesión en la ventana de aprobación (por defecto la de la pestaña, 8 h); el propietario puede renovarla desde la pestaña o la bandeja (mismo token, contador de caducidad de nuevo desde cero); los clientes no pueden renovar por la API, vuelven a iniciar sesión |
 | Mensajes por lectura | `pageSize` por defecto 100; máximo de la sesión (`pageSizeMax`) 100 / 500 / 1000, elegido por sesión (por defecto el de la pestaña, 500) |
 | Publicaciones, ediciones y borrados | 120 en total por minuto y sesión (`429`) |
 | Limpiezas | una pendiente de confirmación a la vez (`409`); cancelación automática a los 60 s |

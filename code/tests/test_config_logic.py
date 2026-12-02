@@ -328,7 +328,7 @@ def test_ttl_options_and_labels():
     ]
 
 
-@pytest.mark.parametrize("stored, expected", [(24, 24), (0, 0), (8760, 8760), (5, 8), ("x", 8)])
+@pytest.mark.parametrize("stored, expected", [(24, 24), (0, 0), (8760, 8760), (5, 8), ("x", 8), (False, 8), (True, 8)])
 def test_old_ttl_values_load(stored, expected):
     assert normalize_api_local({"ttl_horas": stored})["ttl_horas"] == expected
 

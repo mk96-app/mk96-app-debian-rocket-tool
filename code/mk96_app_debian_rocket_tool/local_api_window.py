@@ -52,15 +52,18 @@ STATUS_ERROR_MARKUP = '<span foreground="#c01c28">{}</span>'
 
 
 def _expiry_text(expires_at: datetime | None, now: datetime) -> str:
-    """`caduca HH:MM` in local time, with the date `dd/mm` when the expiry is not today;
-    `sin caducidad` for a session that never expires."""
+    """`caduca HH:MM` in local time, with the date `dd/mm` when the expiry is not today
+    (`dd/mm/yyyy` when it falls in another year); `sin caducidad` for a session that never
+    expires."""
     if expires_at is None:
         return "sin caducidad"
     expires_local = expires_at.astimezone()
     if expires_local.date() == now.astimezone().date():
         when = f"{expires_local:%H:%M}"
-    else:
+    elif expires_local.year == now.astimezone().year:
         when = f"{expires_local:%d/%m %H:%M}"
+    else:
+        when = f"{expires_local:%d/%m/%Y %H:%M}"
     return f"caduca {when}"
 
 

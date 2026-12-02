@@ -72,6 +72,22 @@ def test_describe_session_other_day_includes_date():
     assert second.endswith(f"caduca {expires:%d/%m} 08:05")
 
 
+def test_describe_session_next_year_expiry_includes_year():
+    now = NOW.replace(hour=14, minute=30)
+    expires = now + timedelta(hours=8760)
+    session = _session({"e1": Grant("e1", frozenset({"READ"}))}, expires=expires)
+    _first, second = describe_session(session, EXPOSURES, "/home/u", now)
+    assert second.endswith(f"caduca {expires:%d/%m/%Y} 14:30")
+    short = describe_session_short("claude-code", expires, now)
+    assert short == f"claude-code · caduca {expires:%d/%m/%Y} 14:30"
+
+
+def test_same_year_expiry_keeps_format_without_year():
+    now = NOW.replace(month=3, day=1, hour=10)
+    expires = now.replace(month=3, day=10, hour=8, minute=5)
+    assert describe_session_short("c", expires, now) == "c · caduca 10/03 08:05"
+
+
 def test_session_row_without_expiry():
     session = _session({"e1": Grant("e1", frozenset({"READ"}))})
     session.expires_at = None
