@@ -209,6 +209,20 @@ class SessionStore:
         with self._lock:
             return self._drop(session_id)
 
+    def renew(self, session_id: str) -> bool:
+        """Restart the clock of a live session: expiry becomes now + its own duration.
+        The token is kept. False (nothing changes) for an unknown, revoked or already
+        expired session, or one that never expires."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or session.expires_at is None:
+                return False
+            now = self._clock()
+            if _is_expired(session, now):
+                return False
+            session.expires_at = now + timedelta(hours=session.options.ttl_hours)
+            return True
+
     def revoke_all(self) -> None:
         with self._lock:
             self._sessions.clear()

@@ -136,7 +136,7 @@ def _section_title(text: str) -> Gtk.Label:
 class LocalApiWindow(Gtk.Box):
     def __init__(self, config: dict, callbacks: dict):
         """callbacks: on_config_changed(config), on_revoke(session_id); optional (absent-safe):
-        on_new_session(), on_copy_token(session_id)."""
+        on_new_session(), on_copy_token(session_id), on_renew(session_id)."""
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self._config = config
         self._callbacks = callbacks
@@ -221,9 +221,10 @@ class LocalApiWindow(Gtk.Box):
             self._status_label.set_text("")
             self._status_label.hide()
 
-    def set_sessions(self, rows: list[tuple[str, tuple[str, str], bool]]) -> None:
-        """rows: (session_id, (line1, line2), can_copy), see describe_session; can_copy is
-        True for sessions created by hand (their token can be copied again)."""
+    def set_sessions(self, rows: list[tuple[str, tuple[str, str], bool, bool]]) -> None:
+        """rows: (session_id, (line1, line2), can_copy, can_renew), see describe_session;
+        can_copy is True for sessions created by hand (their token can be copied again),
+        can_renew for sessions that have an expiry."""
         self._sessions = list(rows)
         self._refresh_sessions()
 
@@ -572,7 +573,7 @@ class LocalApiWindow(Gtk.Box):
         scroll = adjustment.get_value()
         for child in self._sessions_list.get_children():
             self._sessions_list.remove(child)
-        for session_id, (line1, line2), can_copy in self._sessions:
+        for session_id, (line1, line2), can_copy, can_renew in self._sessions:
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             row.set_border_width(6)
             texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
@@ -591,6 +592,13 @@ class LocalApiWindow(Gtk.Box):
                     lambda _b, sid=session_id: self._call_optional("on_copy_token", sid),
                 )
                 row.pack_start(copy_button, False, False, 0)
+            if can_renew:
+                renew_button = Gtk.Button(label="Renovar")
+                renew_button.connect(
+                    "clicked",
+                    lambda _b, sid=session_id: self._call_optional("on_renew", sid),
+                )
+                row.pack_start(renew_button, False, False, 0)
             revoke_button = Gtk.Button(label="Revocar")
             revoke_button.connect(
                 "clicked", lambda _b, sid=session_id: self._callbacks["on_revoke"](sid)

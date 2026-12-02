@@ -286,3 +286,33 @@ def _flags(*allowed):
 def test_effective_grant_intersects_five_permissions(granted, allowed, expected):
     result = effective_grant(Grant("r1", frozenset(granted)), _flags(*allowed))
     assert result == (None if expected is None else Grant("r1", frozenset(expected)))
+
+
+def test_renew_extends_from_now_and_keeps_token():
+    clock = FakeClock()
+    store = _store(clock)
+    session, token = _create(store, ttl_hours=4)
+    clock.advance(hours=3)
+    assert store.renew(session.session_id) is True
+    assert session.expires_at == START + timedelta(hours=7)
+    assert store.authenticate(token) is session
+    clock.advance(hours=3, minutes=59)
+    assert store.authenticate(token) is session
+
+
+def test_renew_refuses_revoked_expired_or_no_expiry():
+    clock = FakeClock()
+    store = _store(clock)
+    revoked, _ = _create(store)
+    store.revoke(revoked.session_id)
+    expired, _ = _create(store, ttl_hours=1)
+    forever, _ = _create(store, ttl_hours=NO_EXPIRY)
+    clock.advance(hours=2)
+    assert store.renew(revoked.session_id) is False
+    assert store.renew(expired.session_id) is False
+    assert store.renew("unknown") is False
+    assert store.renew(forever.session_id) is False
+    assert forever.expires_at is None
+    assert store.authenticate("whatever") is None
+    assert expired.expires_at == START + timedelta(hours=1)
+    assert revoked.session_id not in [s.session_id for s in store.active()]

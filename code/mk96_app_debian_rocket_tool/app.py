@@ -662,6 +662,7 @@ class Application:
                 "on_revoke": self._revoke_api_session,
                 "on_new_session": self._open_new_session_dialog,
                 "on_copy_token": self._copy_session_token,
+                "on_renew": self._renew_api_session,
             }
             self._settings_window = SettingsWindow(
                 self._config,
@@ -843,6 +844,7 @@ class Application:
                 session.session_id,
                 describe_session(session, exposures_by_id, home, now),
                 session.is_manual,
+                session.expires_at is not None,
             )
             for session in sessions
         ]
@@ -851,6 +853,7 @@ class Application:
                 session.session_id,
                 describe_session_short(session.client_name, session.expires_at, now),
                 session.is_manual,
+                session.expires_at is not None,
             )
             for session in sessions
         ]
@@ -859,6 +862,7 @@ class Application:
             self._revoke_api_session,
             self._revoke_all_api_sessions,
             self._copy_session_token,
+            self._renew_api_session,
             self._open_new_session_dialog,
             visible=self._api_server is not None,
         )
@@ -943,6 +947,13 @@ class Application:
     def _revoke_api_session(self, session_id: str) -> None:
         if self._api_sessions is not None and self._api_sessions.revoke(session_id):
             log.info("Local API session %s revoked by the owner", session_id)
+        self._refresh_api_sessions()
+
+    def _renew_api_session(self, session_id: str) -> None:
+        """Main thread (tab button or tray item): restarts the session's clock. Does
+        nothing for a session that is gone, expired or never expires."""
+        if self._api_sessions is not None and self._api_sessions.renew(session_id):
+            log.info("Local API session %s renewed by the owner", session_id)
         self._refresh_api_sessions()
 
     def _revoke_all_api_sessions(self) -> None:

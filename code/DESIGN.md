@@ -123,7 +123,9 @@ python3 -m pytest                        # corre los tests de lógica pura
   `render_prefix` (sustituye `{cliente}` con `str.replace`; otras llaves
   quedan literales) y `describe_program` (nombre amigable del programa que llama, a partir de
   la cadena de procesos). Las sesiones manuales (`create(..., keep_token=True)`) guardan además
-  su token en claro, solo en memoria, para `token_for(session_id)`; se descarta al revocarla,
+  su token en claro, solo en memoria, para `token_for(session_id)`;
+  `renew(session_id)` (solo el dueño, sin endpoint) reinicia la caducidad a ahora + su duración
+  y devuelve False si la sesión no existe, ya caducó o no caduca nunca; se descarta al revocarla,
   caducar o parar la API, y las demás sesiones nunca lo guardan. Protegida con
   un lock: la usan varios hilos de petición.
 - **`local_api_routes.py`** — convierte (método, ruta, cabeceras, cuerpo) en una respuesta,
@@ -176,7 +178,7 @@ python3 -m pytest                        # corre los tests de lógica pura
   `client-bot` y `bot`, con 🔒 y sin botones, más las propias; botón de opción para la
   predeterminada), salas expuestas con cinco columnas de permisos (Leer, Publicar, Editar,
   Borrar, Limpiar) y
-  sesiones activas (dos líneas por sesión, `describe_session`) con revocación, "+ Nueva sesión" y
+  sesiones activas (dos líneas por sesión, `describe_session`) con revocación, "Renovar" (solo sesiones con caducidad), "+ Nueva sesión" y
   "Copiar token" (solo sesiones manuales). Solo edita la config y avisa por callbacks; `app.py` es
   dueña del servidor y de las sesiones. El selector de salas (`gtk_helpers.open_room_picker`)
   se movió a `gtk_helpers.py` y lo comparte el panel Alertas.
@@ -194,7 +196,7 @@ python3 -m pytest                        # corre los tests de lógica pura
   paró antes de abrirla devuelve `DENIED` sin abrirla, y parar la API con la ventana abierta la
   cierra y despierta la petición con `TIMEOUT`. `tray.py` muestra un submenú "Sesiones API" dentro de
   Herramientas (una entrada por sesión para revocarla, más "Nueva sesión..." y "Revocar todas")
-  solo mientras la API está activa; las sesiones manuales añaden "Copiar token". `app.py` crea las
+  solo mientras la API está activa; las sesiones manuales añaden "Copiar token" y las que caducan, "Renovar". `app.py` crea las
   sesiones manuales (`_create_manual_session`), copia el token al portapapeles
   (`_copy_session_token`, nunca lo registra) y, con la API parada, no crea nada: muestra el
   motivo en la pestaña y en una notificación.

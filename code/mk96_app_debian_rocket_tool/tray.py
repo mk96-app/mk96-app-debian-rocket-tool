@@ -21,6 +21,7 @@ ICONS_DIR = os.path.join(os.path.dirname(__file__), "icons")
 MAX_RECENT_ITEMS = 10
 REVOKE_ALL_LABEL = "Revocar todas"
 REVOKE_LABEL = "Revocar"
+RENEW_LABEL = "Renovar"
 COPY_TOKEN_LABEL = "Copiar token"
 NEW_SESSION_LABEL = "Nueva sesión..."
 
@@ -72,18 +73,20 @@ def build_status_lines(connections: list) -> list:
     return lines
 
 
-def build_api_menu_rows(rows: list[tuple[str, str, bool]], visible: bool) -> list[str]:
+def build_api_menu_rows(rows: list[tuple[str, str, bool, bool]], visible: bool) -> list[str]:
     """Labels of the Herramientas > "Sesiones API" submenu. rows: (session_id, label,
-    can_copy). Per session its label, "Copiar token" (only when can_copy, i.e. manual
-    sessions) and "Revocar"; then "Nueva sesión..." and "Revocar todas". Empty when the
+    can_copy, can_renew). Per session its label, "Copiar token" (only when can_copy, i.e.
+    manual sessions), "Renovar" (only when can_renew, i.e. it has an expiry) and "Revocar"; then "Nueva sesión..." and "Revocar todas". Empty when the
     submenu is hidden (API off)."""
     if not visible:
         return []
     labels: list[str] = []
-    for _session_id, label, can_copy in rows:
+    for _session_id, label, can_copy, can_renew in rows:
         labels.append(label)
         if can_copy:
             labels.append(COPY_TOKEN_LABEL)
+        if can_renew:
+            labels.append(RENEW_LABEL)
         labels.append(REVOKE_LABEL)
     return labels + [NEW_SESSION_LABEL, REVOKE_ALL_LABEL]
 
@@ -115,12 +118,13 @@ class Tray:
         self._on_toggle_rule = None
         self._pending_meetings = []  # avisos disparados sin descartar: {id, titulo, enlace}
         self._upcoming_meetings = []  # próximas 1-3, solo informativas: {id, titulo, hora_texto}
-        # (session_id, label, can_copy) of local API sessions
+        # (session_id, label, can_copy, can_renew) of local API sessions
         self._api_rows: list[tuple[str, str, bool]] = []
         self._api_visible = False
         self._on_revoke_api_session: Callable[[str], None] | None = None
         self._on_revoke_all_api_sessions: Callable[[], None] | None = None
         self._on_copy_api_token: Callable[[str], None] | None = None
+        self._on_renew_api_session: Callable[[str], None] | None = None
         self._on_new_api_session: Callable[[], None] | None = None
 
         self._menu = Gtk.Menu()
@@ -191,18 +195,20 @@ class Tray:
 
     def set_api_sessions(
         self,
-        rows: list[tuple[str, str, bool]],
+        rows: list[tuple[str, str, bool, bool]],
         on_revoke: Callable[[str], None],
         on_revoke_all: Callable[[], None],
         on_copy_token: Callable[[str], None],
+        on_renew: Callable[[str], None],
         on_new_session: Callable[[], None],
         visible: bool,
     ) -> None:
-        """Local API sessions (rows: (session_id, label, can_copy)). Called on every
+        """Local API sessions (rows: (session_id, label, can_copy, can_renew)). Called on every
         scheduler tick, so the menu is only rebuilt when something changed."""
         self._on_revoke_api_session = on_revoke
         self._on_revoke_all_api_sessions = on_revoke_all
         self._on_copy_api_token = on_copy_token
+        self._on_renew_api_session = on_renew
         self._on_new_api_session = on_new_session
         if (rows, visible) == (self._api_rows, self._api_visible):
             return
@@ -215,7 +221,7 @@ class Tray:
         "Nueva sesión..."; "Revocar todas" is shown but disabled."""
         api_item = Gtk.MenuItem(label="Sesiones API")
         api_submenu = Gtk.Menu()
-        for session_id, label, can_copy in self._api_rows:
+        for session_id, label, can_copy, can_renew in self._api_rows:
             session_item = Gtk.MenuItem(label=label)
             session_submenu = Gtk.Menu()
             if can_copy:
@@ -223,6 +229,13 @@ class Tray:
                     make_action_item(
                         COPY_TOKEN_LABEL,
                         lambda session_id=session_id: self._on_copy_api_token(session_id),
+                    )
+                )
+            if can_renew:
+                session_submenu.append(
+                    make_action_item(
+                        RENEW_LABEL,
+                        lambda session_id=session_id: self._on_renew_api_session(session_id),
                     )
                 )
             session_submenu.append(

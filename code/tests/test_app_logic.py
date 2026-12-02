@@ -552,6 +552,22 @@ def test_copy_token_noop_for_requested_session(monkeypatch):
     assert clipboard.text is None and not clipboard.stored
 
 
+def test_renew_api_session_refreshes_lists():
+    application = _app_with_store()
+    session, _token = application._api_sessions.create(
+        "cli", ["curl"], "curl", "/home/u", 42, REAL_GRANTS, OPTIONS
+    )
+    before = session.expires_at
+    application._renew_api_session(session.session_id)
+    assert session.expires_at >= before
+    assert application._refreshed == 1
+    application._api_sessions.revoke(session.session_id)
+    application._renew_api_session(session.session_id)
+    application._api_sessions = None
+    application._renew_api_session("x")
+    assert application._refreshed == 3
+
+
 def test_new_session_dialog_when_api_stopped_shows_reason_and_opens_nothing(monkeypatch):
     application = _app_with_store()
     application._api_sessions = None

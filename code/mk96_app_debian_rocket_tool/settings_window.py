@@ -81,7 +81,7 @@ class SettingsWindow(Gtk.Window):
         self.alerts.set_known_rooms(servidor_id, rooms)
         self.local_api.set_known_rooms(servidor_id, rooms)
 
-    def set_api_sessions(self, rows: list[tuple[str, tuple[str, str], bool]]) -> None:
+    def set_api_sessions(self, rows: list[tuple[str, tuple[str, str], bool, bool]]) -> None:
         self.local_api.set_sessions(rows)
 
     def set_api_status(self, text: str | None) -> None:

@@ -194,7 +194,9 @@ si lo permites, editen, borren o vacíen mensajes, siempre con tu aprobación. V
    desmarcados, también en las salas que ya tenías expuestas. Una sala sin ningún permiso no
    se ofrece a nadie.
 
-La pestaña también lista las sesiones activas y permite revocarlas; en el menú de la bandeja,
+La pestaña también lista las sesiones activas y permite revocarlas o **renovarlas** (el
+contador de caducidad vuelve a empezar con la misma duración y el token no cambia; no se
+ofrece en las sesiones sin caducidad, y una sesión ya caducada no se puede renovar). En el menú de la bandeja,
 **Herramientas ▸ Sesiones API** muestra las mismas sesiones, "Nueva sesión..." y "Revocar todas".
 
 #### Sesiones manuales y copiar el token
