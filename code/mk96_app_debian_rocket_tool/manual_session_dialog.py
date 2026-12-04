@@ -12,8 +12,7 @@ from collections.abc import Callable
 import gi
 
 gi.require_version("Gtk", "3.0")
-gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GLib, Gtk
+from gi.repository import GLib, Gtk
 
 from mk96_app_debian_rocket_tool.api_approval_dialog import (
     apply_capabilities,
@@ -29,6 +28,7 @@ from mk96_app_debian_rocket_tool.config import (
     API_TTL_HOURS_OPTIONS,
     describe_ttl,
 )
+from mk96_app_debian_rocket_tool.gtk_helpers import copy_secret_to_clipboard
 from mk96_app_debian_rocket_tool.local_api_routes import CapabilitiesFn
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     Grant,
@@ -64,18 +64,21 @@ class NewSessionDialog(Gtk.Dialog):
         default_template_id: str | None,
         default_ttl_hours: int,
         default_max_read: int,
+        clipboard_seconds: int,
         on_create: Callable[[str, dict[str, Grant], SessionOptions], str],
         capabilities_for: CapabilitiesFn,
     ):
         """`on_create(client_name, grants, options)` creates the session and returns its
         token, which the dialog then shows. If it raises, the error is shown here (never
-        a token) and the dialog stays on the form. Not modal: it never blocks the app.
+        a token) and the dialog stays on the form. `clipboard_seconds`: when Copiar clears
+        the token from the clipboard again (see copy_secret_to_clipboard). Not modal: it never blocks the app.
         `capabilities_for(exposure)` tells what the Rocket.Chat user can do in each room."""
         super().__init__(title="Crear sesión de API", transient_for=parent, modal=False)
         self._exposures = exposures
         self._templates = list(templates)
         self._on_create = on_create
         self._capabilities_for = capabilities_for
+        self._clipboard_seconds = clipboard_seconds
         self.set_default_size(480, -1)
 
         box = self.get_content_area()
@@ -211,6 +214,4 @@ class NewSessionDialog(Gtk.Dialog):
         self._copy_button.grab_focus()
 
     def _on_copy(self, _button) -> None:
-        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-        clipboard.set_text(self._token_entry.get_text(), -1)
-        clipboard.store()
+        copy_secret_to_clipboard(self._token_entry.get_text(), self._clipboard_seconds)

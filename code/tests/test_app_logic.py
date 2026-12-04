@@ -8,6 +8,7 @@ from mk96_app_debian_rocket_tool.app import (
     PendingClean,
     changes_sessions,
 )
+from mk96_app_debian_rocket_tool.config import BUILTIN_TEMPLATES
 from mk96_app_debian_rocket_tool.local_api_routes import (
     ApiRequest,
     ApprovalRequest,
@@ -259,8 +260,9 @@ def test_open_approval_dialog_passes_snapshot_defaults_and_requested_options(
     application._open_approval_dialog(pending)
     dialog = recording_dialog.created[0]
     # built-ins first, then the snapshot's custom templates
-    assert [t["id"] for t in dialog.templates] == ["client-bot", "bot", "robot"]
-    assert dialog.templates[2] == API_SETTINGS["plantillas"][0]
+    builtin_ids = [t["id"] for t in BUILTIN_TEMPLATES]
+    assert [t["id"] for t in dialog.templates] == builtin_ids + ["robot"]
+    assert dialog.templates[len(builtin_ids)] == API_SETTINGS["plantillas"][0]
     assert dialog.default_template_id == "robot"
     assert (dialog.ttl, dialog.max_read) == (24, 100)
     assert dialog.request.requested == REQUESTED
@@ -506,9 +508,11 @@ REAL_GRANTS = {"exp-1": Grant("exp-1", frozenset({"READ"}))}
 
 
 def _app_with_store():
+    from mk96_app_debian_rocket_tool.config import default_config
     from mk96_app_debian_rocket_tool.local_api_sessions import SessionStore
 
     application = Application.__new__(Application)
+    application._config = default_config()
     application._api_sessions = SessionStore()
     application._refreshed = 0
     application._refresh_api_sessions = lambda: setattr(
@@ -524,7 +528,7 @@ def test_create_manual_session_returns_token_and_lists_it():
     token = application._create_manual_session("tool", REAL_GRANTS, OPTIONS)
     assert token
     (session,) = application._api_sessions.active()
-    assert session.is_manual and session.program == MANUAL_PROGRAM
+    assert session.program == MANUAL_PROGRAM
     assert session.client_name == "tool"
     assert application._api_sessions.token_for(session.session_id) == token
     assert application._refreshed == 1
@@ -546,13 +550,17 @@ def test_copy_token_of_manual_session_puts_it_on_the_clipboard(monkeypatch):
     assert clipboard.text == token and clipboard.stored
 
 
-def test_copy_token_noop_for_requested_session(monkeypatch):
+def test_copy_token_of_requested_session_too_but_not_of_a_revoked_one(monkeypatch):
     application = _app_with_store()
     clipboard = FakeClipboard()
     monkeypatch.setattr(app_module, "_get_clipboard", lambda: clipboard)
-    session, _token = application._api_sessions.create(
+    session, token = application._api_sessions.create(
         "cli", ["curl"], "curl", "/home/u", 42, REAL_GRANTS, OPTIONS
     )
+    application._copy_session_token(session.session_id)
+    assert clipboard.text == token
+    clipboard.text, clipboard.stored = None, False
+    application._api_sessions.revoke(session.session_id)
     application._copy_session_token(session.session_id)
     application._copy_session_token("unknown")
     assert clipboard.text is None and not clipboard.stored
@@ -727,3 +735,21 @@ def test_capability_refresh_triggers(monkeypatch):
     refreshed.clear()
     application._refresh_all_capabilities()
     assert refreshed == ["srv-1"]
+
+
+@pytest.mark.parametrize(("answer", "left"), [(False, 2), (True, 0)])
+def test_revoke_all_asks_first_and_cancel_keeps_sessions(answer, left):
+    application = _app_with_store()
+    for _ in range(2):
+        application._api_sessions.create("cli", ["curl"], "curl", "/home/u", 42, REAL_GRANTS, OPTIONS)
+    asked = []
+    application._confirm_revoke_all = lambda count: asked.append(count) or answer
+    application._revoke_all_api_sessions()
+    assert asked == [2]
+    assert len(application._api_sessions.active()) == left
+
+
+def test_revoke_all_without_sessions_asks_nothing():
+    application = _app_with_store()
+    application._confirm_revoke_all = lambda count: pytest.fail("must not ask")
+    application._revoke_all_api_sessions()

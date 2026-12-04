@@ -18,6 +18,9 @@ from mk96_app_debian_rocket_tool.config import (
     API_TTL_HOURS_OPTIONS,
     NO_EXPIRY,
     describe_ttl,
+    API_CLIPBOARD_SECONDS_OPTIONS,
+    CLIPBOARD_NEVER,
+    describe_clipboard_seconds,
     normalize_rule,
     normalize_server,
     parse_config,
@@ -279,6 +282,7 @@ def test_default_config_has_api_local_off_and_empty():
         "activa": False,
         "ttl_horas": 8,
         "max_mensajes_lectura": 500,
+        "portapapeles_segundos": 45,
         "salas": [],
         "plantillas": [],
         "plantilla_defecto": "client-bot",
@@ -306,11 +310,15 @@ def test_parse_config_normalizes_api_local():
     assert api["salas"][0]["publicar"] is False
 
 
-@pytest.mark.parametrize("raw", [None, {"ttl_horas": "x", "max_mensajes_lectura": 7}])
+@pytest.mark.parametrize(
+    "raw",
+    [None, {"ttl_horas": "x", "max_mensajes_lectura": 7, "portapapeles_segundos": 7}],
+)
 def test_normalize_api_local_invalid_values_fall_back_to_defaults(raw):
     api = normalize_api_local(raw)
     assert api["ttl_horas"] == 8
     assert api["max_mensajes_lectura"] == 500
+    assert api["portapapeles_segundos"] == 45
     assert api["activa"] is False
 
 
@@ -326,6 +334,21 @@ def test_ttl_options_and_labels():
         "1 h", "4 h", "8 h", "1 día", "1 semana", "1 mes", "1 trimestre", "1 año",
         "Sin caducidad",
     ]
+
+
+def test_clipboard_options_and_labels():
+    assert API_CLIPBOARD_SECONDS_OPTIONS == (15, 30, 45, 60, 120, 300, CLIPBOARD_NEVER)
+    assert CLIPBOARD_NEVER == 0
+    assert [describe_clipboard_seconds(s) for s in API_CLIPBOARD_SECONDS_OPTIONS] == [
+        "15 s", "30 s", "45 s", "1 min", "2 min", "5 min", "Nunca",
+    ]
+
+
+@pytest.mark.parametrize(
+    "stored, expected", [(15, 15), (0, 0), (300, 300), (46, 45), ("x", 45), (False, 45), (True, 45)]
+)
+def test_clipboard_seconds_load(stored, expected):
+    assert normalize_api_local({"portapapeles_segundos": stored})["portapapeles_segundos"] == expected
 
 
 @pytest.mark.parametrize("stored, expected", [(24, 24), (0, 0), (8760, 8760), (5, 8), ("x", 8), (False, 8), (True, 8)])
@@ -386,10 +409,17 @@ def test_builtin_templates_always_present_and_first():
     custom = {"id": "a", "nombre": "Mine", "texto": "m "}
     for raw in ({}, {"plantillas": [custom]}, {"plantillas": 5}, {"plantillas": []}):
         merged = all_templates(normalize_api_local(raw))
-        assert [t["id"] for t in merged[:2]] == ["client-bot", "bot"]
-        assert merged[0] == {"id": "client-bot", "nombre": "ClientBot", "texto": "🤖 [{cliente}] "}
-        assert merged[1] == {"id": "bot", "nombre": "Bot", "texto": "🤖 "}
-    assert all_templates(normalize_api_local({"plantillas": [custom]}))[2:] == [custom]
+        assert merged[: len(BUILTIN_TEMPLATES)] == [
+            {"id": "client-bot", "nombre": "Client", "texto": "🤖 [{cliente}] "},
+            {"id": "bot", "nombre": "Bot", "texto": "🤖 "},
+            {"id": "client", "nombre": "Simple", "texto": "[{cliente}] "},
+            {"id": "client-bold", "nombre": "Negrita", "texto": "*{cliente}:* "},
+            {"id": "auto", "nombre": "Auto", "texto": "⚙️ [{cliente}] "},
+            {"id": "notice", "nombre": "Aviso", "texto": "📢 "},
+        ]
+    assert all_templates(normalize_api_local({"plantillas": [custom]}))[len(BUILTIN_TEMPLATES):] == [
+        custom
+    ]
     assert normalize_api_local({"plantillas": 5})["plantillas"] == []
     # Fresh copies: mutating the merged list never alters the constants.
     all_templates({})[0]["texto"] = "x"

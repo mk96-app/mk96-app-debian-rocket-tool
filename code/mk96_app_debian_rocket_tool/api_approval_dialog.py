@@ -49,29 +49,35 @@ CHAIN_SEPARATOR = " ← "
 UNKNOWN_PROCESS = "desconocido"
 UNKNOWN_FOLDER = "desconocida"
 NO_PREFIX_LABEL = "Sin prefijo"
+NO_PREFIX_TEXT = "—"
+NO_PREFIX_ID = ""  # combo id of "Sin prefijo"; template ids are never empty
 REQUESTED_MARK = "(solicitado)"
 TEMPLATE_MAX_CHARS = 40  # the template combo ellipsizes past this, so it never widens the dialog
-# Permission columns of the rooms grids (name, header). A permission without a column is
+# Permission columns of the rooms grids (name, header abbreviation, full name shown as the
+# header tooltip). Short headers keep the columns narrow. A permission without a column is
 # never ticked from a grid.
 GRID_PERMISSIONS = (
-    (PERMISSION_READ, "Leer"),
-    (PERMISSION_POST, "Publicar"),
-    (PERMISSION_EDIT, "Editar"),
-    (PERMISSION_DELETE, "Borrar"),
-    (PERMISSION_CLEAN, "Limpiar"),
+    (PERMISSION_READ, "R", "Leer"),
+    (PERMISSION_POST, "W", "Publicar"),
+    (PERMISSION_EDIT, "Ed", "Editar"),
+    (PERMISSION_DELETE, "Rm", "Borrar"),
+    (PERMISSION_CLEAN, "Cls", "Limpiar"),
 )
+PERMISSION_FULL_NAMES = {permission: full_name for permission, _abbr, full_name in GRID_PERMISSIONS}
 MISSING_CAPABILITY_TOOLTIP = "Tu usuario de Rocket.Chat no tiene este permiso"
 
 
 def check_state(
     permission: str, ticked: bool, editable: bool, capabilities: frozenset[str]
-) -> tuple[bool, bool, str | None]:
-    """(active, sensitive, tooltip) of one rooms-grid checkbox. A permission the
-    Rocket.Chat user lacks is always unticked and insensitive, with
+) -> tuple[bool, bool, str]:
+    """(active, sensitive, tooltip) of one rooms-grid checkbox. The tooltip is the
+    permission's full name (the column header is only an abbreviation). A permission the
+    Rocket.Chat user lacks is always unticked and insensitive, and its tooltip adds
     MISSING_CAPABILITY_TOOLTIP, whatever is ticked or stored in the config."""
+    full_name = PERMISSION_FULL_NAMES[permission]
     if permission not in capabilities:
-        return False, False, MISSING_CAPABILITY_TOOLTIP
-    return ticked, editable, None
+        return False, False, f"{full_name}: {MISSING_CAPABILITY_TOOLTIP}"
+    return ticked, editable, full_name
 
 
 def grants_from_selection(
@@ -175,9 +181,12 @@ def build_rooms_section(
     header_name = _markup_label(title_markup)
     header_name.set_hexpand(True)
     header.attach(header_name, 0, 0, 1, 1)
-    for index, ((_permission, title), column) in enumerate(zip(GRID_PERMISSIONS, columns)):
-        column_title = _markup_label(f"<b>{title}</b>")
+    for index, ((_permission, abbreviation, full_name), column) in enumerate(
+        zip(GRID_PERMISSIONS, columns)
+    ):
+        column_title = _markup_label(f"<b>{abbreviation}</b>")
         column_title.set_xalign(0.5)
+        column_title.set_tooltip_text(full_name)
         header.attach(column_title, index + 1, 0, 1, 1)
         column.add_widget(column_title)
     box.pack_start(header, False, False, 0)
@@ -189,7 +198,9 @@ def build_rooms_section(
         name.set_hexpand(True)
         grid.attach(name, 0, row, 1, 1)
         row_checks: dict[str, Gtk.CheckButton] = {}
-        for index, ((permission, _title), column) in enumerate(zip(GRID_PERMISSIONS, columns)):
+        for index, ((permission, _abbreviation, _full_name), column) in enumerate(
+            zip(GRID_PERMISSIONS, columns)
+        ):
             check = Gtk.CheckButton()
             check.set_halign(Gtk.Align.CENTER)
             check.set_active(permission in checks[exposure["id"]])
@@ -237,25 +248,36 @@ def selection_from_checks(
     }
 
 
+def prefix_choices(templates: list[dict]) -> list[tuple[str, str]]:
+    """(combo id, text) of the prefix combo: "Sin prefijo" first, then one per template
+    as "name — text"."""
+    choices = [(NO_PREFIX_ID, f"{NO_PREFIX_LABEL} — {NO_PREFIX_TEXT}")]
+    choices += [(t["id"], f'{t["nombre"]} — {t["texto"]}') for t in templates]
+    return choices
+
+
+def prefix_combo_template_id(combo: Gtk.ComboBoxText) -> str | None:
+    """Template id chosen in a combo from build_prefix_combo; None for "Sin prefijo"."""
+    return combo.get_active_id() or None
+
+
 def build_prefix_combo(templates: list[dict], template_id: str | None) -> Gtk.ComboBoxText:
-    """Combo with one entry per template plus a last "Sin prefijo", set to `template_id`
-    (or "Sin prefijo" when unknown). Long texts are ellipsized and the full text goes
-    in the tooltip, so the dialog never widens."""
+    """Combo with "Sin prefijo" and one entry per template (prefix_choices), set to
+    `template_id` (or "Sin prefijo" when unknown). Long texts are ellipsized and the full
+    text goes in the tooltip, so the dialog never widens."""
     combo = Gtk.ComboBoxText()
-    for template in templates:
-        combo.append_text(f'{template["nombre"]} — {template["texto"]}')
-    combo.append_text(NO_PREFIX_LABEL)
+    for choice_id, text in prefix_choices(templates):
+        combo.append(choice_id, text)
     for cell in combo.get_cells():
         cell.set_property("ellipsize", Pango.EllipsizeMode.END)
         cell.set_property("max-width-chars", TEMPLATE_MAX_CHARS)
+    texts = {t["id"]: t["texto"] for t in templates}
 
     def on_changed(widget: Gtk.ComboBoxText) -> None:
-        index = widget.get_active()
-        widget.set_tooltip_text(templates[index]["texto"] if 0 <= index < len(templates) else None)
+        widget.set_tooltip_text(texts.get(prefix_combo_template_id(widget)))
 
     combo.connect("changed", on_changed)
-    ids = [t["id"] for t in templates]
-    combo.set_active(ids.index(template_id) if template_id in ids else len(ids))
+    combo.set_active_id(template_id if template_id in texts else NO_PREFIX_ID)
     return combo
 
 
@@ -274,8 +296,7 @@ def selected_options(
     read_combo: Gtk.ComboBoxText,
 ) -> SessionOptions:
     """Session options for the three combos built by the functions above."""
-    index = prefix_combo.get_active()
-    template_id = templates[index]["id"] if 0 <= index < len(templates) else None
+    template_id = prefix_combo_template_id(prefix_combo)
     return options_from_selection(
         template_id,
         templates,

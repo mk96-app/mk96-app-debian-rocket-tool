@@ -140,9 +140,10 @@ def test_status_lines_error_without_message_has_fallback():
     assert build_status_lines([_conn(connected=False)]) == ["Trabajo: sin conexión"]
 
 
-# -- submenú Herramientas > "Sesiones API" ----------------------------------------------
+# -- menú "API" -------------------------------------------------------------------------
 
 from mk96_app_debian_rocket_tool.tray import (
+    CONFIGURE_API_LABEL,
     COPY_TOKEN_LABEL,
     NEW_SESSION_LABEL,
     RENEW_LABEL,
@@ -152,32 +153,30 @@ from mk96_app_debian_rocket_tool.tray import (
 )
 
 
-def test_tray_api_submenu_hidden_when_api_off():
-    assert build_api_menu_rows([("s1", "cli · caduca 18:40", True, True)], visible=False) == []
+def test_tray_api_menu_only_offers_settings_when_api_off():
+    assert build_api_menu_rows([("s1", "cli · caduca 18:40", True)], visible=False) == [
+        CONFIGURE_API_LABEL
+    ]
 
 
 @pytest.mark.parametrize(
     ("rows", "expected"),
     [
         (
-            [("s1", "uno · caduca 18:40", True, True)],
-            ["uno · caduca 18:40", COPY_TOKEN_LABEL, RENEW_LABEL, REVOKE_LABEL, NEW_SESSION_LABEL, REVOKE_ALL_LABEL],
+            [("s1", "uno · caduca 18:40", True)],
+            ["uno · caduca 18:40", COPY_TOKEN_LABEL, RENEW_LABEL, REVOKE_LABEL],
         ),
         (
-            [("s2", "dos · caduca 19:00", False, True)],
-            ["dos · caduca 19:00", RENEW_LABEL, REVOKE_LABEL, NEW_SESSION_LABEL, REVOKE_ALL_LABEL],
+            [("s1", "uno", True), ("s2", "dos · sin caducidad", False)],
+            ["uno", COPY_TOKEN_LABEL, RENEW_LABEL, REVOKE_LABEL, "dos · sin caducidad", COPY_TOKEN_LABEL, REVOKE_LABEL],
         ),
-        (
-            [("s3", "tres · sin caducidad", True, False)],
-            ["tres · sin caducidad", COPY_TOKEN_LABEL, REVOKE_LABEL, NEW_SESSION_LABEL, REVOKE_ALL_LABEL],
-        ),
-        (
-            [("s1", "uno", True, True), ("s2", "dos", False, False)],
-            ["uno", COPY_TOKEN_LABEL, RENEW_LABEL, REVOKE_LABEL, "dos", REVOKE_LABEL, NEW_SESSION_LABEL, REVOKE_ALL_LABEL],
-        ),
-        ([], [NEW_SESSION_LABEL, REVOKE_ALL_LABEL]),
+        ([], []),
     ],
-    ids=["copy_and_renew", "renew_only", "copy_no_renew", "mixed", "no_sessions"],
+    ids=["renewable", "mixed", "no_sessions"],
 )
 def test_build_api_menu_rows_visible(rows, expected):
-    assert build_api_menu_rows(rows, visible=True) == expected
+    assert build_api_menu_rows(rows, visible=True) == expected + [
+        NEW_SESSION_LABEL,
+        REVOKE_ALL_LABEL,
+        CONFIGURE_API_LABEL,
+    ]

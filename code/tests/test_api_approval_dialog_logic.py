@@ -208,11 +208,11 @@ def test_grid_shows_the_five_permissions_in_order():
     from mk96_app_debian_rocket_tool.api_approval_dialog import GRID_PERMISSIONS
 
     assert GRID_PERMISSIONS == (
-        ("READ", "Leer"),
-        ("POST", "Publicar"),
-        ("EDIT", "Editar"),
-        ("DELETE", "Borrar"),
-        ("CLEAN", "Limpiar"),
+        ("READ", "R", "Leer"),
+        ("POST", "W", "Publicar"),
+        ("EDIT", "Ed", "Editar"),
+        ("DELETE", "Rm", "Borrar"),
+        ("CLEAN", "Cls", "Limpiar"),
     )
 
 
@@ -235,9 +235,25 @@ def test_initial_selection_never_ticks_what_the_rocket_user_lacks():
     assert _initial([exposure], requested, read_post_only)["checks"] == {"a": POST}
 
 
-def test_check_state_missing_capability_is_unticked_insensitive_with_tooltip():
+def test_check_state_tooltip_names_the_permission_and_why_it_is_missing():
     assert MISSING_CAPABILITY_TOOLTIP == "Tu usuario de Rocket.Chat no tiene este permiso"
-    assert check_state("EDIT", True, True, READ_POST) == (False, False, MISSING_CAPABILITY_TOOLTIP)
-    assert check_state("EDIT", True, True, frozenset(PERMISSIONS)) == (True, True, None)
-    # Forbidden by the config only: insensitive, no capability tooltip.
-    assert check_state("POST", False, False, READ_POST) == (False, False, None)
+    assert check_state("EDIT", True, True, READ_POST) == (
+        False,
+        False,
+        "Editar: Tu usuario de Rocket.Chat no tiene este permiso",
+    )
+    assert check_state("EDIT", True, True, frozenset(PERMISSIONS)) == (True, True, "Editar")
+    # Forbidden by the config only: insensitive, just the name.
+    assert check_state("POST", False, False, READ_POST) == (False, False, "Publicar")
+
+
+def test_prefix_choices_put_no_prefix_first():
+    from mk96_app_debian_rocket_tool.api_approval_dialog import NO_PREFIX_ID, prefix_choices
+
+    templates = [{"id": "bot", "nombre": "Bot", "texto": "🤖 "}, {"id": "m", "nombre": "Mía", "texto": "x "}]
+    assert prefix_choices(templates) == [
+        (NO_PREFIX_ID, "Sin prefijo — —"),
+        ("bot", "Bot — 🤖 "),
+        ("m", "Mía — x "),
+    ]
+    assert NO_PREFIX_ID not in {t["id"] for t in templates}

@@ -16,6 +16,7 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk
 
 from mk96_app_debian_rocket_tool import sound_manager
+from mk96_app_debian_rocket_tool.config import CLIPBOARD_NEVER
 from mk96_app_debian_rocket_tool.dbus_utils import ServiceUnavailable, call_sync, get_proxy
 
 NOTIFICATIONS_BUS_NAME = "org.freedesktop.Notifications"
@@ -376,3 +377,28 @@ def open_room_picker(parent: Gtk.Window, known_rooms: list) -> dict | None:
     if selected_room_id is None:
         return None
     return next((r for r in known_rooms if r["room_id"] == selected_room_id), None)
+
+
+def copy_secret_to_clipboard(
+    secret: str, clear_after_seconds: int, clipboard=None, schedule=None
+) -> None:
+    """Main thread: puts a secret (an API token) on the clipboard and, after
+    `clear_after_seconds`, empties the clipboard if it still holds that secret, so it does
+    not linger there (CLIPBOARD_NEVER: never emptied). Whatever the user copied in between
+    is left alone. A clipboard history manager may still keep its own copy."""
+    clipboard = clipboard or Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    schedule = schedule or GLib.timeout_add_seconds
+    clipboard.set_text(secret, -1)
+    clipboard.store()
+    if clear_after_seconds == CLIPBOARD_NEVER:
+        return
+
+    def clear_if_unchanged(board, text, *_user_data) -> None:
+        if text == secret:
+            board.set_text("", -1)
+
+    def clear() -> bool:
+        clipboard.request_text(clear_if_unchanged)
+        return False
+
+    schedule(clear_after_seconds, clear)

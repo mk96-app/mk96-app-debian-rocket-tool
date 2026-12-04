@@ -27,7 +27,7 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     SessionOptions,
     SessionStore,
 )
-from mk96_app_debian_rocket_tool.config import NO_EXPIRY
+from mk96_app_debian_rocket_tool.config import BUILTIN_TEMPLATES, NO_EXPIRY
 from mk96_app_debian_rocket_tool.rest_client import RestApiError
 
 START = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
@@ -785,10 +785,10 @@ def test_prefix_templates_endpoint_needs_no_token():
     assert response.headers["content-type"] == "application/json"
     assert response.body == {
         "items": [
-            {"id": "client-bot", "name": "ClientBot", "text": "🤖 [{cliente}] ", "builtIn": True},
-            {"id": "bot", "name": "Bot", "text": "🤖 ", "builtIn": True},
-            {"id": "mine", "name": "Mine", "text": "m ", "builtIn": False},
-        ],
+            {"id": t["id"], "name": t["nombre"], "text": t["texto"], "builtIn": True}
+            for t in BUILTIN_TEMPLATES
+        ]
+        + [{"id": "mine", "name": "Mine", "text": "m ", "builtIn": False}],
         "defaultId": "client-bot",
     }
 
@@ -797,7 +797,7 @@ def test_prefix_templates_endpoint_no_custom_and_no_default():
     env = Env()
     env.settings.update({"plantillas": [], "plantilla_defecto": None})
     body = env.call("GET", "/v1/prefix-templates").body
-    assert [i["id"] for i in body["items"]] == ["client-bot", "bot"]
+    assert [i["id"] for i in body["items"]] == [t["id"] for t in BUILTIN_TEMPLATES]
     assert body["defaultId"] is None
 
 

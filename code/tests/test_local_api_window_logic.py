@@ -108,24 +108,36 @@ def test_describe_session_short(case):
         assert text == f"claude-code · caduca {expires:%d/%m} 08:05"
 
 
-def test_template_rows_order_and_flags():
-    from mk96_app_debian_rocket_tool.local_api_window import template_rows
+@pytest.mark.parametrize(
+    "default_id, ttl, expected_prefix, expected_ttl",
+    [
+        ("client-bot", 8, "Client", "8 h"),
+        ("pr", 0, "PR bot", "Sin caducidad"),
+        (None, 24, "Sin prefijo", "1 día"),
+        ("gone", 168, "Sin prefijo", "1 semana"),
+    ],
+)
+def test_describe_defaults_one_short_line(default_id, ttl, expected_prefix, expected_ttl):
+    from mk96_app_debian_rocket_tool.local_api_window import describe_defaults
 
     api_local = {
         "plantillas": [{"id": "pr", "nombre": "PR bot", "texto": "[PR {cliente}]"}],
-        "plantilla_defecto": "client-bot",
+        "plantilla_defecto": default_id,
+        "ttl_horas": ttl,
+        "max_mensajes_lectura": 500,
+        "portapapeles_segundos": 60,
     }
-    rows = template_rows(api_local)
-    assert rows == [
-        (None, "Sin prefijo", "—", False, False),
-        ("client-bot", "ClientBot 🔒", "🤖 [{cliente}] ", True, False),
-        ("bot", "Bot 🔒", "🤖 ", False, False),
-        ("pr", "PR bot", "[PR {cliente}]", False, True),
-    ]
-    api_local["plantilla_defecto"] = None
-    assert [r[3] for r in template_rows(api_local)] == [True, False, False, False]
-    api_local["plantilla_defecto"] = "gone"
-    assert [r[3] for r in template_rows(api_local)] == [True, False, False, False]
+    assert describe_defaults(api_local) == (
+        f"Duración: {expected_ttl} · Máx. mensajes: 500 · Prefijo: {expected_prefix}"
+        " · Portapapeles: 1 min"
+    )
+
+
+def test_prefix_example_shows_a_message_with_the_prefix():
+    from mk96_app_debian_rocket_tool.local_api_window import prefix_example
+
+    assert prefix_example("🤖 [{cliente}] ") == 'Ejemplo: "🤖 [claude-code] este es tu mensaje"'
+    assert prefix_example(None) == 'Ejemplo: "este es tu mensaje"'
 
 
 def test_flags_from_checks_never_write_permissions_the_rocket_user_lacks():

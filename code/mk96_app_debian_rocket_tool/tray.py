@@ -24,6 +24,8 @@ REVOKE_LABEL = "Revocar"
 RENEW_LABEL = "Renovar"
 COPY_TOKEN_LABEL = "Copiar token"
 NEW_SESSION_LABEL = "Nueva sesión..."
+API_MENU_LABEL = "API"
+CONFIGURE_API_LABEL = "⚙ Configurar API..."
 
 
 def add_to_recent(recent: list, etiqueta: str, rid: str, max_items: int = MAX_RECENT_ITEMS) -> list:
@@ -73,22 +75,20 @@ def build_status_lines(connections: list) -> list:
     return lines
 
 
-def build_api_menu_rows(rows: list[tuple[str, str, bool, bool]], visible: bool) -> list[str]:
-    """Labels of the Herramientas > "Sesiones API" submenu. rows: (session_id, label,
-    can_copy, can_renew). Per session its label, "Copiar token" (only when can_copy, i.e.
-    manual sessions), "Renovar" (only when can_renew, i.e. it has an expiry) and "Revocar"; then "Nueva sesión..." and "Revocar todas". Empty when the
-    submenu is hidden (API off)."""
+def build_api_menu_rows(rows: list[tuple[str, str, bool]], visible: bool) -> list[str]:
+    """Labels of the top-level "API" menu. rows: (session_id, label, can_renew). Per
+    session its label, "Copiar token", "Renovar" (only when can_renew, i.e. it has an
+    expiry) and "Revocar"; then "Nueva sesión...", "Revocar todas" and the shortcut to the
+    API settings. With the API off (not visible) only the shortcut remains."""
     if not visible:
-        return []
+        return [CONFIGURE_API_LABEL]
     labels: list[str] = []
-    for _session_id, label, can_copy, can_renew in rows:
-        labels.append(label)
-        if can_copy:
-            labels.append(COPY_TOKEN_LABEL)
+    for _session_id, label, can_renew in rows:
+        labels += [label, COPY_TOKEN_LABEL]
         if can_renew:
             labels.append(RENEW_LABEL)
         labels.append(REVOKE_LABEL)
-    return labels + [NEW_SESSION_LABEL, REVOKE_ALL_LABEL]
+    return labels + [NEW_SESSION_LABEL, REVOKE_ALL_LABEL, CONFIGURE_API_LABEL]
 
 
 class Tray:
@@ -118,7 +118,7 @@ class Tray:
         self._on_toggle_rule = None
         self._pending_meetings = []  # avisos disparados sin descartar: {id, titulo, enlace}
         self._upcoming_meetings = []  # próximas 1-3, solo informativas: {id, titulo, hora_texto}
-        # (session_id, label, can_copy, can_renew) of local API sessions
+        # (session_id, label, can_renew) of local API sessions
         self._api_rows: list[tuple[str, str, bool]] = []
         self._api_visible = False
         self._on_revoke_api_session: Callable[[str], None] | None = None
@@ -203,7 +203,7 @@ class Tray:
         on_new_session: Callable[[], None],
         visible: bool,
     ) -> None:
-        """Local API sessions (rows: (session_id, label, can_copy, can_renew)). Called on every
+        """Local API sessions (rows: (session_id, label, can_renew)). Called on every
         scheduler tick, so the menu is only rebuilt when something changed."""
         self._on_revoke_api_session = on_revoke
         self._on_revoke_all_api_sessions = on_revoke_all
@@ -217,20 +217,27 @@ class Tray:
         self.rebuild_menu()
 
     def _build_api_item(self) -> Gtk.MenuItem:
-        """The "Sesiones API" submenu of Herramientas. With no sessions it still offers
-        "Nueva sesión..."; "Revocar todas" is shown but disabled."""
-        api_item = Gtk.MenuItem(label="Sesiones API")
+        """The top-level "API" menu (see build_api_menu_rows). With no sessions it still
+        offers "Nueva sesión..."; "Revocar todas" is shown but disabled. With the API off
+        it only holds the shortcut to its settings."""
+        api_item = Gtk.MenuItem(label=API_MENU_LABEL)
         api_submenu = Gtk.Menu()
-        for session_id, label, can_copy, can_renew in self._api_rows:
+        configure_item = make_action_item(
+            CONFIGURE_API_LABEL, lambda: self._on_open_settings("api_local")
+        )
+        if not self._api_visible:
+            api_submenu.append(configure_item)
+            api_item.set_submenu(api_submenu)
+            return api_item
+        for session_id, label, can_renew in self._api_rows:
             session_item = Gtk.MenuItem(label=label)
             session_submenu = Gtk.Menu()
-            if can_copy:
-                session_submenu.append(
-                    make_action_item(
-                        COPY_TOKEN_LABEL,
-                        lambda session_id=session_id: self._on_copy_api_token(session_id),
-                    )
+            session_submenu.append(
+                make_action_item(
+                    COPY_TOKEN_LABEL,
+                    lambda session_id=session_id: self._on_copy_api_token(session_id),
                 )
+            )
             if can_renew:
                 session_submenu.append(
                     make_action_item(
@@ -256,6 +263,8 @@ class Tray:
         )
         revoke_all_item.set_sensitive(bool(self._api_rows))
         api_submenu.append(revoke_all_item)
+        api_submenu.append(Gtk.SeparatorMenuItem())
+        api_submenu.append(configure_item)
         api_item.set_submenu(api_submenu)
         return api_item
 
@@ -344,6 +353,7 @@ class Tray:
         )
         meetings_item.set_submenu(meetings_submenu)
         self._menu.append(meetings_item)
+        self._menu.append(self._build_api_item())
         self._menu.append(Gtk.SeparatorMenuItem())
 
         tools_item = Gtk.MenuItem(label="Herramientas")
@@ -356,8 +366,6 @@ class Tray:
         tools_submenu.append(
             make_action_item("Carpeta de sonidos", self._on_open_sounds_folder)
         )
-        if build_api_menu_rows(self._api_rows, self._api_visible):
-            tools_submenu.append(self._build_api_item())
         tools_item.set_submenu(tools_submenu)
         self._menu.append(tools_item)
 

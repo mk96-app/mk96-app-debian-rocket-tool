@@ -38,7 +38,11 @@ from mk96_app_debian_rocket_tool.clean_confirm_dialog import (
     DECISION_TIMEOUT as CLEAN_TIMEOUT,
     CleanConfirmDialog,
 )
-from mk96_app_debian_rocket_tool.gtk_helpers import notify_error, notify_message
+from mk96_app_debian_rocket_tool.gtk_helpers import (
+    copy_secret_to_clipboard,
+    notify_error,
+    notify_message,
+)
 from mk96_app_debian_rocket_tool.local_api_routes import (
     ApiRequest,
     ApiResponse,
@@ -719,7 +723,7 @@ class Application:
     # -- Ventana de configuración ------------------------------------------------------
 
     def _open_settings(self, pagina: str | None = None) -> None:
-        """pagina: pestaña a mostrar ("servidores", "alertas" o "reuniones"); sin ella, la
+        """pagina: pestaña a mostrar ("servidores", "alertas", "reuniones" o "api_local"); sin ella, la
         ventana se abre en Servidores y, si ya estaba abierta, se deja como está."""
         if self._settings_window is None:
             server_callbacks = {
@@ -918,7 +922,6 @@ class Application:
             (
                 session.session_id,
                 describe_session(session, exposures_by_id, home, now),
-                session.is_manual,
                 session.expires_at is not None,
             )
             for session in sessions
@@ -927,7 +930,6 @@ class Application:
             (
                 session.session_id,
                 describe_session_short(session.client_name, session.expires_at, now),
-                session.is_manual,
                 session.expires_at is not None,
             )
             for session in sessions
@@ -950,14 +952,13 @@ class Application:
     def _create_manual_session(
         self, client_name: str, grants: dict[str, Grant], options: SessionOptions
     ) -> str:
-        """Main thread: creates a session by hand, keeps its token in memory so it can be
-        copied later, and returns the token. Raises RuntimeError (never with the token)
-        when the API is not running."""
+        """Main thread: creates a session by hand and returns its token. Raises
+        RuntimeError (never with the token) when the API is not running."""
         sessions = self._api_sessions
         if sessions is None:
             raise RuntimeError(API_STATUS_NOT_RUNNING)
         session, token = sessions.create(
-            client_name, [], MANUAL_PROGRAM, None, 0, grants, options, keep_token=True
+            client_name, [], MANUAL_PROGRAM, None, 0, grants, options
         )
         log.info("Local API session %s created by the owner", session.session_id)
         self._refresh_api_sessions()
@@ -977,15 +978,15 @@ class Application:
         return create
 
     def _copy_session_token(self, session_id: str) -> None:
-        """Main thread: puts the token of a manual session on the clipboard. Does nothing
-        for any other session or one that is gone."""
+        """Main thread: puts a session's token on the clipboard (emptied again after the
+        configured `portapapeles_segundos`, see copy_secret_to_clipboard). Does nothing for a session that is gone or
+        expired."""
         sessions = self._api_sessions
         token = sessions.token_for(session_id) if sessions is not None else None
         if token is None:
             return
-        clipboard = _get_clipboard()
-        clipboard.set_text(token, -1)
-        clipboard.store()
+        clear_after_seconds = self._config["api_local"]["portapapeles_segundos"]
+        copy_secret_to_clipboard(token, clear_after_seconds, _get_clipboard())
         log.info("Token of local API session %s copied to the clipboard", session_id)
 
     def _open_new_session_dialog(self) -> None:
@@ -1013,6 +1014,7 @@ class Application:
             api.get("plantilla_defecto"),
             api.get("ttl_horas"),
             api.get("max_mensajes_lectura"),
+            api["portapapeles_segundos"],
             self._create_callback_for(self._api_generation),
             self._capabilities_for,
         )
@@ -1035,10 +1037,28 @@ class Application:
         self._refresh_api_sessions()
 
     def _revoke_all_api_sessions(self) -> None:
-        if self._api_sessions is not None:
-            self._api_sessions.revoke_all()
+        """Main thread (tray): revokes every session after the owner confirms it."""
+        sessions = self._api_sessions
+        count = len(sessions.active()) if sessions is not None else 0
+        if count and self._confirm_revoke_all(count):
+            sessions.revoke_all()
             log.info("Local API sessions revoked by the owner")
         self._refresh_api_sessions()
+
+    def _confirm_revoke_all(self, count: int) -> bool:
+        dialog = Gtk.MessageDialog(
+            modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            text=f"¿Revocar las {count} sesiones de la API?" if count > 1 else "¿Revocar la sesión de la API?",
+        )
+        dialog.format_secondary_text("Los programas que las usan perderán el acceso.")
+        dialog.add_button("Cancelar", Gtk.ResponseType.CANCEL)
+        revoke_button = dialog.add_button("Revocar todas", Gtk.ResponseType.OK)
+        revoke_button.get_style_context().add_class("destructive-action")
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        response = dialog.run()
+        dialog.destroy()
+        return response == Gtk.ResponseType.OK
 
     def _request_approval(
         self, request: ApprovalRequest, generation: int

@@ -205,26 +205,17 @@ def test_render_prefix(template, client, expected):
     assert render_prefix(template, client) == expected
 
 
-def _create_kept(store, keep_token, ttl_hours=8):
+def _create_kept(store, ttl_hours=8, program=MANUAL_PROGRAM):
     options = SessionOptions(ttl_hours=ttl_hours, max_read=500, prefix_template=None)
-    return store.create(
-        "mine", [], MANUAL_PROGRAM, None, 0, {}, options, keep_token=keep_token
-    )
+    return store.create("mine", [], program, None, 0, {}, options)
 
 
-def test_manual_session_keeps_token():
+@pytest.mark.parametrize("program", [MANUAL_PROGRAM, "Claude Code"])
+def test_every_session_keeps_its_token_in_the_store_only(program):
     store = _store(FakeClock())
-    session, token = _create_kept(store, True)
-    assert session.is_manual is True
+    session, token = _create_kept(store, program=program)
     assert store.token_for(session.session_id) == token
     assert store.authenticate(token) is session
-
-
-def test_requested_session_has_no_token():
-    store = _store(FakeClock())
-    session, _token = _create_kept(store, False)
-    assert session.is_manual is False
-    assert store.token_for(session.session_id) is None
     assert store.token_for("unknown") is None
     assert not hasattr(session, "token")
 
@@ -232,10 +223,10 @@ def test_requested_session_has_no_token():
 def test_revoked_or_expired_manual_session_drops_token():
     clock = FakeClock()
     store = _store(clock)
-    a, _ = _create_kept(store, True)
-    b, _ = _create_kept(store, True)
-    c, token_c = _create_kept(store, True, ttl_hours=1)
-    d, _ = _create_kept(store, True)
+    a, _ = _create_kept(store)
+    b, _ = _create_kept(store)
+    c, token_c = _create_kept(store, ttl_hours=1)
+    d, _ = _create_kept(store)
     store.revoke(a.session_id)
     assert store.token_for(a.session_id) is None
     assert a.session_id not in store._kept_tokens
@@ -247,7 +238,7 @@ def test_revoked_or_expired_manual_session_drops_token():
     assert store.prune_expired() is True
     assert store.token_for(b.session_id) is None
     assert b.session_id not in store._kept_tokens
-    e, _ = _create_kept(store, True)
+    e, _ = _create_kept(store)
     store.revoke_all()
     assert store.token_for(e.session_id) is None
     assert store.token_for(d.session_id) is None
@@ -257,7 +248,7 @@ def test_revoked_or_expired_manual_session_drops_token():
 def test_token_for_never_hands_out_token_of_expired_session():
     clock = FakeClock()
     store = _store(clock)
-    session, _ = _create_kept(store, True, ttl_hours=1)
+    session, _ = _create_kept(store, ttl_hours=1)
     clock.advance(hours=2)
     assert store.token_for(session.session_id) is None  # before any authenticate/prune
     assert store.token_for(session.session_id) is None

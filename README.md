@@ -60,10 +60,11 @@ Un calendario local (funciona aunque no estés conectado a ningún servidor):
 |---|---|
 | Estado de conexión | Muestra si cada servidor está conectado |
 | Notificaciones especiales recientes | Al hacer clic se abre el historial de esa sala |
-| Configuración... | Abre la ventana de ajustes (pestañas Servidores, Alertas y Reuniones) |
+| Configuración... | Abre la ventana de ajustes (pestañas Servidores, Alertas, Reuniones y API local) |
 | Alertas | Lista tus reglas con una casilla para activar o desactivar cada una |
 | Reuniones | Muestra las próximas reuniones y da acceso a su configuración |
-| Herramientas | "Marcar como leído...", cambiar tu estado (disponible, ausente, ocupado, invisible) y abrir la carpeta de sonidos propios; el submenú "Sesiones API" (solo con la API en marcha) |
+| API | Con la API en marcha, cada sesión (Copiar token, Renovar, Revocar), "Nueva sesión..." y "Revocar todas" (pide confirmación); siempre "⚙ Configurar API...", que abre la pestaña API local |
+| Herramientas | "Marcar como leído...", cambiar tu estado (disponible, ausente, ocupado, invisible) y abrir la carpeta de sonidos propios |
 | No molestar | Silencio de 1 hora, 4 horas o indefinido, y "Desactivar" |
 | Salir | Cierra la aplicación |
 
@@ -183,11 +184,15 @@ si lo permites, editen, borren o vacíen mensajes, siempre con tu aprobación. V
 ### Activarla
 
 1. Abre **Configuración...** y ve a la pestaña **API local**.
-2. Activa la API y elige los valores **por defecto** de la duración de las sesiones (1 h, 4 h, 8 h, 1 día,
-   1 semana, 1 mes, 1 trimestre, 1 año o sin caducidad; por defecto 8 h) y del máximo de mensajes por lectura (100, 500 o 1000; por
-   defecto 500). Cada sesión puede cambiarlos en la ventana de aprobación.
-3. Define las **plantillas de prefijo** (tabla con un botón de opción para la plantilla por
-   defecto; ver más abajo).
+2. Activa la API. Debajo de las salas, la sección **Valores por defecto** resume en una línea
+   la duración, el máximo de mensajes, el prefijo y el borrado del portapapeles; su botón **Editar** abre una ventana
+   pequeña donde eliges la **duración** de las sesiones (1 h, 4 h, 8 h, 1 día,
+   1 semana, 1 mes, 1 trimestre, 1 año o sin caducidad; por defecto 8 h) y del máximo de mensajes que una sesión puede leer hacia atrás (**Máx. mensajes**: 100, 500 o 1000; por
+   defecto 500). Cada sesión puede cambiarlos en la ventana de aprobación. **Borrar
+   portapapeles** (15 s, 30 s, 45 s, 1 min, 2 min, 5 min o Nunca; por defecto 45 s) es el
+   tiempo tras el que un token copiado se borra del portapapeles.
+3. En esa misma ventana elige el **Prefijo** por defecto en un desplegable (ver más abajo);
+   los botones de al lado añaden, editan o quitan tus plantillas propias.
 4. Añade las salas que quieres exponer (por servidor) y marca sus permisos en cada una:
    **Leer**, **Publicar**, **Editar**, **Borrar** y **Limpiar** (ver
    [Editar, borrar y limpiar](#editar-borrar-y-limpiar)). Editar, Borrar y Limpiar vienen
@@ -196,22 +201,22 @@ si lo permites, editen, borren o vacíen mensajes, siempre con tu aprobación. V
    desmarcados y desactivados (ver [Permisos según tu usuario de
    Rocket.Chat](#permisos-según-tu-usuario-de-rocketchat)).
 
-La pestaña también lista las sesiones activas y permite revocarlas o **renovarlas** (el
+La pestaña también lista las sesiones activas y permite **copiar su token**, revocarlas o **renovarlas** (el
 contador de caducidad vuelve a empezar con la misma duración y el token no cambia; no se
 ofrece en las sesiones sin caducidad, y una sesión ya caducada no se puede renovar). En el menú de la bandeja,
-**Herramientas ▸ Sesiones API** muestra las mismas sesiones, "Nueva sesión..." y "Revocar todas".
+el menú **API** muestra las mismas sesiones, "Nueva sesión...", "Revocar todas" (pide confirmación antes de revocar) y "⚙ Configurar API...".
 
 #### Sesiones manuales y copiar el token
 
 Además de las sesiones que aprueba un programa al conectarse, puedes crear una **a mano** para
 pasarle el token a una herramienta: pulsa **+ Nueva sesión** en la pestaña o, en la bandeja,
-**Herramientas ▸ Sesiones API ▸ Nueva sesión...**. Eliges el nombre del cliente, las salas
+**API ▸ Nueva sesión...**. Eliges el nombre del cliente, las salas
 (Leer, Publicar, Editar, Borrar o Limpiar; hace falta al menos un permiso), el prefijo, la
-duración y la lectura máxima, y la ventana muestra el token con un botón **Copiar**. Solo las
-sesiones manuales (programa "Manual (creada desde la app)") permiten **Copiar token** más
-tarde, desde la pestaña o la bandeja, mientras la sesión exista. Ese token se guarda **solo en memoria** (nunca en disco ni
-en los logs) y se pierde al cerrar la aplicación o revocar la sesión. Una sesión que pidió un
-programa nunca guarda su token. Hace falta que la API esté en marcha; si no, se muestra el
+duración y la lectura máxima, y la ventana muestra el token con un botón **Copiar**. Todas las
+sesiones (manuales o pedidas por un programa) permiten **Copiar token** más tarde, desde la
+pestaña o la bandeja, mientras la sesión exista. Ese token se guarda **solo en memoria** (nunca
+en disco ni en los logs) y se pierde al cerrar la aplicación o revocar la sesión. Al copiarlo,
+la app vacía el portapapeles pasado el tiempo de **Borrar portapapeles** (45 s por defecto) si todavía contiene ese token. Hace falta que la API esté en marcha; si no, se muestra el
 motivo.
 
 ### Usarla
@@ -288,13 +293,14 @@ defecto (`defaultId`, `null` si no hay):
 
 ```
 curl --unix-socket "$S" http://local/v1/prefix-templates
-# -> {"items": [{"id": "client-bot", "name": "ClientBot", "text": "🤖 [{cliente}] ", "builtIn": true},
+# -> {"items": [{"id": "client-bot", "name": "Client", "text": "🤖 [{cliente}] ", "builtIn": true},
 #               {"id": "bot", "name": "Bot", "text": "🤖 ", "builtIn": true}],
 #     "defaultId": "client-bot"}
 ```
 
-Cada plantilla indica con `builtIn` si es de fábrica. Las dos de fábrica tienen ids fijos:
-`client-bot` ("ClientBot") y `bot` ("Bot"). Las que crees tú reciben un id aleatorio. Los
+Cada plantilla indica con `builtIn` si es de fábrica. Las seis de fábrica tienen ids fijos:
+`client-bot` ("Client"), `bot` ("Bot"), `client` ("Simple"), `client-bold` ("Negrita"),
+`auto` ("Auto") y `notice` ("Aviso"). Las que crees tú reciben un id aleatorio. Los
 antiguos ids `robot` y `robot-cliente` fueron sustituidos por `bot` y `client-bot`; pedir un
 id antiguo da `400`.
 
@@ -311,13 +317,17 @@ id antiguo da `400`.
 - En la misma ventana eliges, **para esa sesión**, el prefijo, la duración (de 1 h a 1 año, o sin caducidad)
   y la lectura máxima (100 / 500 / 1000). Aparecen preseleccionados los que pidió el cliente
   (ver arriba) o, si no pidió nada, los de la pestaña.
-- **Plantillas de prefijo**: en la pestaña **API local** una tabla lista las plantillas
-  (nombre y texto) y un botón de opción marca la plantilla por defecto (o **Sin prefijo**).
+- **Plantillas de prefijo**: en la pestaña **API local**, **Valores por defecto → Editar**,
+  el desplegable **Prefijo** lista **Sin prefijo** (arriba) y las plantillas (nombre y texto); la que
+  eliges es la de por defecto. Debajo se ve un ejemplo del mensaje. El desplegable no crece
+  por muchas plantillas que añadas.
   En el texto, `{cliente}` se sustituye por el nombre del cliente; cualquier otra llave se
-  publica tal cual. Siempre existen dos plantillas **de fábrica**, que no se pueden editar ni
-  borrar (se marcan con 🔒): "ClientBot" (`🤖 [{cliente}] `, id `client-bot`, la plantilla por
-  defecto) y "Bot" (`🤖 `, id `bot`). Además puedes añadir **plantillas propias**, que sí se
-  editan y se borran. En la ventana de aprobación eliges una plantilla o **Sin prefijo**.
+  publica tal cual. Siempre existen seis plantillas **de fábrica**, que no se pueden editar ni
+  borrar (se marcan con 🔒): "Client" (`🤖 [{cliente}] `, id `client-bot`, la plantilla por
+  defecto), "Bot" (`🤖 `, id `bot`), "Simple" (`[{cliente}] `), "Negrita"
+  (`*{cliente}:* `), "Auto" (`⚙️ [{cliente}] `) y "Aviso" (`📢 `). Además puedes añadir
+  **plantillas propias** con **+**, que sí se editan (✎) y se borran (🗑); una nueva queda
+  como la de por defecto. En la ventana de aprobación eliges una plantilla o **Sin prefijo**.
 - El texto de la plantilla se copia a la sesión al aprobarla: editar o borrar la plantilla
   después no cambia el prefijo de las sesiones ya abiertas.
 - Una sala no concedida a la sesión responde `404`.
@@ -339,9 +349,13 @@ cada sala. La app lo lee al conectar, cada 15 minutos y al abrir la pestaña **A
 | Borrar | `delete-message`, o `delete-own-message` con el borrado activado (`Message_AllowDeleting`) |
 | Limpiar | `clean-channel-history` (normalmente solo lo tiene un administrador) |
 
+- Las columnas de permisos llevan siglas: **R** (Leer), **W** (Publicar), **Ed** (Editar),
+  **Rm** (Borrar) y **Cls** (Limpiar). Al pasar el ratón por la sigla o por la casilla sale
+  el nombre completo.
 - En la pestaña, en la ventana de aprobación y en la de nueva sesión, un permiso que no tienes
-  sale **desmarcado y desactivado**, con el aviso "Tu usuario de Rocket.Chat no tiene este
-  permiso". Tu ajuste guardado no se toca: si recuperas el permiso, vuelve a aplicarse.
+  sale **desmarcado y desactivado**, con el aviso "<permiso>: Tu usuario de Rocket.Chat no
+  tiene este permiso". Tu ajuste guardado no se toca: si recuperas el permiso, vuelve a
+  aplicarse.
 - Una sesión nunca puede usar un permiso que tu usuario no tiene: si lo pierdes con la sesión
   abierta, la siguiente petición que lo use responde `403`.
 - Hasta la primera lectura (p. ej. si Rocket.Chat no responde al arrancar) solo están
@@ -427,9 +441,10 @@ de la sesión) y `prefix` (texto ya con el nombre del cliente, o `null` sin pref
 - Solo local: sin puerto de red, únicamente el socket privado de tu usuario.
 - Los tokens solo existen en memoria (solo se guarda su SHA-256) y nunca se escriben en
   disco ni en los logs. Reiniciar la app termina todas las sesiones.
-- Las sesiones manuales (las crea el propietario en la app) guardan además su token en claro,
-  solo en memoria, para poder copiarlo; se pierde al cerrar la app y se descarta al revocar
+- Cada sesión guarda además su token en claro, solo en memoria, para poder copiarlo desde la app; se pierde al cerrar la app y se descarta al revocar
   la sesión, al caducar o al parar la API.
+- Un token copiado se borra del portapapeles pasado el tiempo configurado (45 s por defecto; "Nunca" lo desactiva) si sigue ahí (lo que copies después
+  no se toca). Un gestor de historial del portapapeles puede guardar su propia copia.
 - Un token no está ligado a un proceso: cualquier proceso de tu usuario que lo tenga puede
   usarlo.
 - El contenido de los mensajes que devuelve la API es contenido de usuario no fiable: los

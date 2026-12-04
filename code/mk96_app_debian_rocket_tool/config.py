@@ -45,6 +45,21 @@ def describe_ttl(hours: int) -> str:
 
 API_READ_LIMIT_OPTIONS = (100, 500, 1000)
 API_DEFAULT_READ_LIMIT = 500
+CLIPBOARD_NEVER = 0  # portapapeles_segundos value: a copied token is never cleared
+# Seconds after which a copied token is cleared from the clipboard.
+API_CLIPBOARD_SECONDS_OPTIONS = (15, 30, 45, 60, 120, 300, CLIPBOARD_NEVER)
+API_DEFAULT_CLIPBOARD_SECONDS = 45
+SECONDS_PER_MINUTE = 60
+
+
+def describe_clipboard_seconds(seconds: int) -> str:
+    """Label of a clipboard clearing time: `15 s`, `1 min`, ..., `Nunca`."""
+    if seconds == CLIPBOARD_NEVER:
+        return "Nunca"
+    if seconds % SECONDS_PER_MINUTE == 0:
+        return f"{seconds // SECONDS_PER_MINUTE} min"
+    return f"{seconds} s"
+
 API_DEFAULT_ROOM_TYPE = "c"
 # Per-room permission flags of an exposed room, in the order of
 # local_api_sessions.PERMISSIONS (READ, POST, EDIT, DELETE, CLEAN).
@@ -102,8 +117,12 @@ def normalize_exposure(raw: dict) -> dict:
 
 
 BUILTIN_TEMPLATES: tuple[dict, ...] = (
-    {"id": "client-bot", "nombre": "ClientBot", "texto": "🤖 [{cliente}] "},
+    {"id": "client-bot", "nombre": "Client", "texto": "🤖 [{cliente}] "},
     {"id": "bot", "nombre": "Bot", "texto": "🤖 "},
+    {"id": "client", "nombre": "Simple", "texto": "[{cliente}] "},
+    {"id": "client-bold", "nombre": "Negrita", "texto": "*{cliente}:* "},
+    {"id": "auto", "nombre": "Auto", "texto": "⚙️ [{cliente}] "},
+    {"id": "notice", "nombre": "Aviso", "texto": "📢 "},
 )
 DEFAULT_TEMPLATE_ID = BUILTIN_TEMPLATES[0]["id"]
 # Ids the built-ins had before they became fixed constants; a saved default using one
@@ -142,6 +161,7 @@ def normalize_api_local(raw: dict | None) -> dict:
     raw = raw or {}
     ttl = raw.get("ttl_horas")
     limit = raw.get("max_mensajes_lectura")
+    clipboard_seconds = raw.get("portapapeles_segundos")
     templates = []
     seen: set[str] = {t["id"] for t in BUILTIN_TEMPLATES}
     stored = raw.get("plantillas")
@@ -168,6 +188,10 @@ def normalize_api_local(raw: dict | None) -> dict:
         "max_mensajes_lectura": (
             limit if limit in API_READ_LIMIT_OPTIONS else API_DEFAULT_READ_LIMIT
         ),
+        "portapapeles_segundos": clipboard_seconds
+        if not isinstance(clipboard_seconds, bool)
+        and clipboard_seconds in API_CLIPBOARD_SECONDS_OPTIONS
+        else API_DEFAULT_CLIPBOARD_SECONDS,
         "salas": [normalize_exposure(s) for s in raw.get("salas", []) or []],
         "plantillas": templates,
         "plantilla_defecto": default_id,

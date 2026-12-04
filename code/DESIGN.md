@@ -121,10 +121,10 @@ python3 -m pytest                        # corre los tests de lógica pura
   borrar comparten el mismo cupo). Permisos por sala, en este orden: `READ`, `POST`, `EDIT`,
   `DELETE`, `CLEAN`. También define
   `SessionOptions` (duración, límite de lectura y texto de la plantilla de prefijo, copiado al
-  aprobar la sesión; `MANUAL_PROGRAM` y `Session.is_manual` marcan las sesiones creadas a mano),
+  aprobar la sesión; `MANUAL_PROGRAM` es el programa de las sesiones creadas a mano),
   `render_prefix` (sustituye `{cliente}` con `str.replace`; otras llaves
   quedan literales) y `describe_program` (nombre amigable del programa que llama, a partir de
-  la cadena de procesos). Las sesiones manuales (`create(..., keep_token=True)`) guardan además
+  la cadena de procesos). Todas las sesiones guardan además
   su token en claro, solo en memoria, para `token_for(session_id)`;
   `renew(session_id)` (solo el dueño, sin endpoint) reinicia la caducidad a ahora + su duración
   y devuelve False si la sesión no existe, ya caducó o no caduca nunca; se descarta al revocarla,
@@ -173,9 +173,11 @@ python3 -m pytest                        # corre los tests de lógica pura
   diálogo de aprobación.
 - **`api_approval_dialog.py`** — ventana que aparece cuando un programa local pide una
   sesión: nombre del cliente, Programa, Carpeta, Detalles (cadena de procesos y PID) y salas
-  expuestas, con casillas de los cinco permisos (leer, publicar, editar, borrar, limpiar)
-  para reducirlos (las que el usuario de Rocket.Chat no tiene salen desmarcadas y desactivadas,
-  con el tooltip "Tu usuario de Rocket.Chat no tiene este permiso": `check_state` y
+  expuestas, con casillas de los cinco permisos (leer, publicar, editar, borrar, limpiar;
+  encabezados con siglas R, W, Ed, Rm, Cls y el nombre completo como tooltip del encabezado y
+  de cada casilla, `GRID_PERMISSIONS`) para reducirlos (las que el usuario de Rocket.Chat no
+  tiene salen desmarcadas y desactivadas, con el tooltip "<permiso>: Tu usuario de
+  Rocket.Chat no tiene este permiso": `check_state` y
   `apply_capabilities`, que también se usa al llegar una instantánea nueva), y selectores de
   prefijo (plantilla o "Sin prefijo"), duración y lectura máxima de esa sesión; los valores
   iniciales salen de lo que pidió el cliente (marcados "(solicitado)") o de los de la pestaña
@@ -194,13 +196,16 @@ python3 -m pytest                        # corre los tests de lógica pura
   callback que devuelve el token y lo muestra con un botón "Copiar"; los errores del callback se
   muestran sin token y la ventana no es modal. Reutiliza los constructores de `api_approval_dialog.py`.
 - **`local_api_window.py`** — pestaña "API local" de la ventana de Configuración: interruptor,
-  duración y límite de lectura por defecto, tabla de plantillas de prefijo (las dos de fábrica
-  `client-bot` y `bot`, con 🔒 y sin botones, más las propias; botón de opción para la
-  predeterminada), salas expuestas con cinco columnas de permisos (Leer, Publicar, Editar,
+  sección "Valores por defecto" con un resumen de una línea (`describe_defaults`, pura) y un
+  botón "Editar" que abre una ventana modal (`_open_defaults_window`, rehecha en cada
+  apertura) con Duración, Máx. mensajes, Borrar portapapeles y Prefijo: un desplegable (`build_prefix_combo`)
+  con "Sin prefijo" arriba, las de fábrica (🔒) y las propias (el combo trabaja por id:
+  `prefix_choices`, `prefix_combo_template_id`), que fija la predeterminada, botones
+  de icono para añadir/editar/quitar las propias y un ejemplo del mensaje (`prefix_example`), salas expuestas con cinco columnas de permisos (Leer, Publicar, Editar,
   Borrar, Limpiar; un permiso que el usuario de Rocket.Chat no tiene sale desmarcado y
   desactivado, y al guardar `flags_from_checks` lo deja fuera para no reescribir su flag) y
   sesiones activas (dos líneas por sesión, `describe_session`) con revocación, "Renovar" (solo sesiones con caducidad), "+ Nueva sesión" y
-  "Copiar token" (solo sesiones manuales). Solo edita la config y avisa por callbacks; `app.py` es
+  "Copiar token" (todas las sesiones). Solo edita la config y avisa por callbacks; `app.py` es
   dueña del servidor y de las sesiones. El selector de salas (`gtk_helpers.open_room_picker`)
   se movió a `gtk_helpers.py` y lo comparte el panel Alertas.
 - **Conexión de la API local** — `app.py` arranca/para el servidor cuando cambia
@@ -223,11 +228,13 @@ python3 -m pytest                        # corre los tests de lógica pura
   (nunca lo modifica, así los hilos de petición siempre leen una instantánea completa) y
   redibuja la pestaña, la ventana de aprobación y la de nueva sesión si cambió. Un fallo deja
   un aviso en el log (solo el tipo de error) y conserva la última instantánea; sin ninguna,
-  solo Leer y Publicar. `_capabilities_for(exposure)` solo lee esa instantánea. `tray.py` muestra un submenú "Sesiones API" dentro de
-  Herramientas (una entrada por sesión para revocarla, más "Nueva sesión..." y "Revocar todas")
-  solo mientras la API está activa; las sesiones manuales añaden "Copiar token" y las que caducan, "Renovar". `app.py` crea las
+  solo Leer y Publicar. `_capabilities_for(exposure)` solo lee esa instantánea. `tray.py` muestra un menú "API" de primer nivel
+  (`build_api_menu_rows`): mientras la API está activa, cada sesión con "Copiar token", "Renovar" (solo
+  las que caducan) y "Revocar", más "Nueva sesión..." y "Revocar todas"; siempre "⚙ Configurar API...",
+  que abre la pestaña API local. "Revocar todas" pide confirmación (`app._confirm_revoke_all`). `app.py` crea las
   sesiones manuales (`_create_manual_session`), copia el token al portapapeles
-  (`_copy_session_token`, nunca lo registra) y, con la API parada, no crea nada: muestra el
+  (`_copy_session_token`, nunca lo registra; `gtk_helpers.copy_secret_to_clipboard`, que también usa
+  el botón Copiar de la ventana de nueva sesión, vacía el portapapeles pasados `portapapeles_segundos` si aún contiene el token) y, con la API parada, no crea nada: muestra el
   motivo en la pestaña y en una notificación.
 
 ## Almacenamiento y persistencia
@@ -237,16 +244,18 @@ python3 -m pytest                        # corre los tests de lógica pura
 - **Reuniones**: `reuniones` en el mismo `config.yaml` -sin credenciales, así que no
   pasa por Secret Service.
 - **API local**: `api_local` en el mismo `config.yaml` (`activa`, `ttl_horas` (1, 4, 8, 24, 168, 720, 2160, 8760 horas o `0` = sin caducidad, constante `NO_EXPIRY` de `config.py`; otro valor carga como 8; `describe_ttl` da la etiqueta),
-  `max_mensajes_lectura`, `plantillas` (`id`, `nombre`, `texto`), `plantilla_defecto`,
+  `max_mensajes_lectura`, `portapapeles_segundos` (15, 30, 45, 60, 120, 300 o `0` = nunca, constante
+  `CLIPBOARD_NEVER`; otro valor carga como 45; `describe_clipboard_seconds` da la etiqueta), `plantillas` (`id`, `nombre`, `texto`), `plantilla_defecto`,
   `salas` con `leer`/`publicar`/`editar`/`borrar`/`limpiar`, booleanos estrictos; los tres
   últimos son `false` por defecto y una config antigua que no los tiene carga con ellos a
-  `false`). Las de fábrica, ClientBot (`client-bot`) y Bot (`bot`),
+  `false`). Las seis de fábrica (`BUILTIN_TEMPLATES`: `client-bot`, `bot`, `client`,
+  `client-bold`, `auto`, `notice`),
   son constantes del código y nunca se guardan; `plantillas` solo contiene las
   personalizadas. Al cargar se descartan las entradas guardadas con ids de fábrica o con los
   ids antiguos `robot`/`robot-cliente`; un `plantilla_defecto` antiguo se traduce a
   `client-bot`/`bot`, si falta pasa a `client-bot` y `null` = Sin prefijo. Desactivada por defecto y sin salas
   expuestas. Los tokens nunca se guardan en disco: de cada sesión vive en memoria el SHA-256 de su token
-  (más el token en claro, solo en las sesiones manuales) y las sesiones se pierden al reiniciar.
+  (más el token en claro, para copiarlo) y las sesiones se pierden al reiniciar.
 - **Sonidos de usuario**: `~/.local/share/mk96-app-debian-rocket-tool/sounds/user/` — el
   paquete Debian nunca escribe ni limpia ahí, así que sobrevive a actualizaciones,
   reinstalaciones o `apt purge` seguido de reinstalación.
