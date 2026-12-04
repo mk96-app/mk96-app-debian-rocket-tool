@@ -107,7 +107,7 @@ Historial de solo lectura de una sala y respuesta de una línea, sin abrir Rocke
 2. Instálalo con `apt`, para que resuelva las dependencias:
 
    ```
-   sudo apt install ./mk96-app-debian-rocket-tool_26-10-1.deb
+   sudo apt install ./mk96-app-debian-rocket-tool_26-12-1.deb
    ```
 
 3. Durante la instalación se pregunta si quieres que la app arranque con la sesión

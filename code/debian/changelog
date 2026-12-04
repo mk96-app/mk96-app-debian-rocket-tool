@@ -1,3 +1,26 @@
+mk96-app-debian-rocket-tool (26-12-1) unstable; urgency=medium
+
+  * Nueva API local: un servidor HTTP privado en un socket Unix (solo tu
+    usuario, sin puerto de red) para que programas como Claude Code lean y
+    escriban en las salas que expongas. GET /v1 describe toda la API.
+  * Sesiones con aprobación: cada programa pide acceso y la app muestra quién
+    llama (programa y carpeta), las salas y sus permisos. También se pueden
+    crear sesiones a mano. Duración de 1 h a 1 año o sin caducidad, máximo de
+    mensajes de lectura y prefijo por sesión. Se pueden renovar, revocar
+    (Revocar todas pide confirmación) y copiar su token.
+  * Cinco permisos por sala (Leer, Publicar, Editar, Borrar, Limpiar),
+    recortados a lo que tu usuario de Rocket.Chat puede hacer en esa sala.
+    Limpiar pide confirmación aparte con cuenta atrás.
+  * Plantillas de prefijo: seis de fábrica y las tuyas propias, con ejemplo.
+  * Pestaña "API local" en Configuración y menú "API" en la bandeja, debajo de
+    Reuniones, con "⚙ Configurar API...".
+  * Seguridad: los tokens solo viven en memoria (nunca en disco ni en logs),
+    límite de 120 acciones por minuto por sesión, bloqueo temporal tras varios
+    rechazos, y un token copiado se borra del portapapeles pasado un tiempo
+    configurable (45 s por defecto).
+
+ -- Andrés <132230860+Markes96@users.noreply.github.com>  Fri, 04 Dec 2026 11:40:39 +0100
+
 mk96-app-debian-rocket-tool (26-10-1) unstable; urgency=medium
 
   * Primera publicación en GitHub. Sin cambios funcionales respecto a la 1.0.0.
