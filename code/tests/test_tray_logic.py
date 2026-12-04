@@ -1,3 +1,4 @@
+import pytest
 from mk96_app_debian_rocket_tool.tray import MAX_RECENT_ITEMS, add_to_recent, remove_from_recent
 from mk96_app_debian_rocket_tool.tray import add_pending_meeting, remove_pending_meeting
 
@@ -137,3 +138,45 @@ def test_status_lines_error_shows_server_and_message():
 
 def test_status_lines_error_without_message_has_fallback():
     assert build_status_lines([_conn(connected=False)]) == ["Trabajo: sin conexión"]
+
+
+# -- menú "API" -------------------------------------------------------------------------
+
+from mk96_app_debian_rocket_tool.tray import (
+    CONFIGURE_API_LABEL,
+    COPY_TOKEN_LABEL,
+    NEW_SESSION_LABEL,
+    RENEW_LABEL,
+    REVOKE_ALL_LABEL,
+    REVOKE_LABEL,
+    build_api_menu_rows,
+)
+
+
+def test_tray_api_menu_only_offers_settings_when_api_off():
+    assert build_api_menu_rows([("s1", "cli · caduca 18:40", True)], visible=False) == [
+        CONFIGURE_API_LABEL
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        (
+            [("s1", "uno · caduca 18:40", True)],
+            ["uno · caduca 18:40", COPY_TOKEN_LABEL, RENEW_LABEL, REVOKE_LABEL],
+        ),
+        (
+            [("s1", "uno", True), ("s2", "dos · sin caducidad", False)],
+            ["uno", COPY_TOKEN_LABEL, RENEW_LABEL, REVOKE_LABEL, "dos · sin caducidad", COPY_TOKEN_LABEL, REVOKE_LABEL],
+        ),
+        ([], []),
+    ],
+    ids=["renewable", "mixed", "no_sessions"],
+)
+def test_build_api_menu_rows_visible(rows, expected):
+    assert build_api_menu_rows(rows, visible=True) == expected + [
+        NEW_SESSION_LABEL,
+        REVOKE_ALL_LABEL,
+        CONFIGURE_API_LABEL,
+    ]

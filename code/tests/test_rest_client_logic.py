@@ -1,6 +1,11 @@
 from urllib.parse import parse_qs, urlencode, urlparse
 
-from mk96_app_debian_rocket_tool.rest_client import RestClient, build_room_description, resolve_room_name
+from mk96_app_debian_rocket_tool.rest_client import (
+    RestClient,
+    build_room_description,
+    parse_api_messages,
+    resolve_room_name,
+)
 
 
 def test_resolve_room_name_channel_uses_fname():
@@ -287,3 +292,187 @@ def test_check_connection_without_username_is_an_error(monkeypatch):
     monkeypatch.setattr(RestClient, "_request", lambda self, m, p, params=None, body=None: {})
     with pytest.raises(RestApiError):
         check_connection("https://x", "u", "t")
+
+
+def test_parse_api_messages_skips_system_messages():
+    raw = [
+        {"_id": "m2", "t": "uj", "u": {"username": "ana"}, "ts": "2026-11-30T10:01:00.000Z"},
+        {"_id": "m1", "u": {"username": "ana"}, "msg": "hola", "ts": "2026-11-30T10:00:00.000Z"},
+    ]
+    result = parse_api_messages(raw)
+    assert [m["id"] for m in result] == ["m1"]
+    assert result[0] == {
+        "id": "m1",
+        "sender": "ana",
+        "alias": None,
+        "text": "hola",
+        "attachments": [],
+        "threadId": None,
+        "ts": "2026-11-30T10:00:00.000Z",
+    }
+
+
+def test_parse_api_messages_maps_attachments_alias_and_thread():
+    raw = [
+        {
+            "_id": "m1",
+            "u": {"username": "bot"},
+            "msg": "",
+            "alias": "GitHub",
+            "tmid": "t1",
+            "ts": "2026-11-30T10:00:00.000Z",
+            "attachments": [
+                {"title": "PR 42", "title_link": "https://github.com/o/r/pull/42", "text": "body"}
+            ],
+        }
+    ]
+    message = parse_api_messages(raw)[0]
+    assert message["alias"] == "GitHub"
+    assert message["threadId"] == "t1"
+    assert message["attachments"] == [
+        {"title": "PR 42", "titleLink": "https://github.com/o/r/pull/42", "text": "body"}
+    ]
+
+
+def test_send_message_returns_id_and_ts(monkeypatch):
+    client = RestClient("https://chat.example.com", "uid", "tok")
+    monkeypatch.setattr(
+        client,
+        "_request",
+        lambda method, path, params=None, body=None: {
+            "message": {"_id": "m1", "ts": "2026-11-30T10:00:00.000Z"}
+        },
+    )
+    assert client.send_message("room1", "hola") == {"id": "m1", "ts": "2026-11-30T10:00:00.000Z"}
+
+
+LATEST = "2026-11-30T10:00:00.000Z"
+
+
+@pytest.mark.parametrize(
+    "tipo,endpoint,count,latest,response,expected,params",
+    [
+        ("c", "channels.history", 50, LATEST, {"messages": [{"_id": "m1"}]}, [{"_id": "m1"}],
+         {"roomId": "room1", "count": 50, "latest": LATEST}),
+        ("p", "groups.history", 50, LATEST, {"messages": [{"_id": "m1"}]}, [{"_id": "m1"}],
+         {"roomId": "room1", "count": 50, "latest": LATEST}),
+        ("d", "im.history", 50, LATEST, {"messages": [{"_id": "m1"}]}, [{"_id": "m1"}],
+         {"roomId": "room1", "count": 50, "latest": LATEST}),
+        ("c", "channels.history", 20, None, {}, [], {"roomId": "room1", "count": 20}),
+    ],
+    ids=["channel", "group", "im", "without_latest_omits_param"],
+)
+def test_history_before_by_room_type_and_optional_latest(
+    monkeypatch, tipo, endpoint, count, latest, response, expected, params
+):
+    client = RestClient("https://chat.example.com", "uid", "tok")
+    calls = []
+
+    def fake_request(method, path, params=None, body=None):
+        calls.append((path, params))
+        return response
+
+    monkeypatch.setattr(client, "_request", fake_request)
+    assert client.history_before("room1", tipo, count, latest) == expected
+    assert calls == [(endpoint, params)]
+
+
+def _capturing_client(monkeypatch, response):
+    client = RestClient("https://chat.example.com", "uid", "tok")
+    calls = []
+
+    def fake_request(method, path, params=None, body=None):
+        calls.append((method, path, params, body))
+        return response
+
+    monkeypatch.setattr(client, "_request", fake_request)
+    return client, calls
+
+
+def test_update_message_posts_chat_update_and_parses_response(monkeypatch):
+    client, calls = _capturing_client(monkeypatch, {
+        "message": {"_id": "m1", "msg": "nuevo", "ts": "t0", "_updatedAt": "t1"}
+    })
+    assert client.update_message("room1", "m1", "nuevo") == {
+        "id": "m1", "ts": "t1", "text": "nuevo"
+    }
+    assert calls == [("POST", "chat.update", None,
+                      {"roomId": "room1", "msgId": "m1", "text": "nuevo"})]
+
+
+def test_update_message_ts_falls_back_to_ts(monkeypatch):
+    client, _ = _capturing_client(monkeypatch, {
+        "message": {"_id": "m1", "msg": "x", "ts": "t0"}
+    })
+    assert client.update_message("r", "m1", "x")["ts"] == "t0"
+
+
+@pytest.mark.parametrize("response", [{}, {"message": None}, {"message": {}}, {"message": "x"}])
+def test_update_message_malformed_response_raises_rest_api_error(monkeypatch, response):
+    client, _ = _capturing_client(monkeypatch, response)
+    with pytest.raises(RestApiError):
+        client.update_message("r", "m1", "x")
+
+
+def test_delete_message_posts_chat_delete(monkeypatch):
+    client, calls = _capturing_client(monkeypatch, {"success": True})
+    assert client.delete_message("room1", "m1") is None
+    assert calls == [("POST", "chat.delete", None, {"roomId": "room1", "msgId": "m1"})]
+
+
+def test_clean_history_posts_rooms_clean_history(monkeypatch):
+    client, calls = _capturing_client(monkeypatch, {"success": True})
+    result = client.clean_history("room1", "2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z", True)
+    assert result is None
+    assert calls == [("POST", "rooms.cleanHistory", None, {
+        "roomId": "room1",
+        "oldest": "2026-01-01T00:00:00Z",
+        "latest": "2026-02-01T00:00:00Z",
+        "inclusive": True,
+        "excludePinned": True,
+    })]
+
+
+@pytest.mark.parametrize("call", [
+    lambda c: c.update_message("r", "m", "t"),
+    lambda c: c.delete_message("r", "m"),
+    lambda c: c.clean_history("r", "a", "b", False),
+])
+@pytest.mark.parametrize("code,error", [(401, AuthError), (400, RestApiError)])
+def test_new_calls_map_http_errors_like_send_message(monkeypatch, call, code, error):
+    monkeypatch.setattr("urllib.request.urlopen", _raise_http(code))
+    with pytest.raises(error) as exc_info:
+        call(RestClient("https://chat.example.com", "uid", "tok"))
+    assert exc_info.value.status == code
+
+
+def test_get_own_roles_reads_me(monkeypatch):
+    client, calls = _capturing_client(monkeypatch, {"roles": ["employee", "x"]})
+    assert client.get_own_roles() == ["employee", "x"]
+    assert calls == [("GET", "me", None, None)]
+
+
+def test_get_own_roles_missing_is_empty(monkeypatch):
+    client, _ = _capturing_client(monkeypatch, {})
+    assert client.get_own_roles() == []
+
+
+def test_list_permission_roles_maps_update(monkeypatch):
+    client, calls = _capturing_client(monkeypatch, {
+        "update": [{"_id": "edit-message", "roles": ["admin"]}, {"_id": "x"}, {"roles": ["a"]}],
+        "remove": [{"_id": "gone", "roles": ["z"]}],
+    })
+    assert client.list_permission_roles() == {"edit-message": ["admin"], "x": []}
+    assert calls == [("GET", "permissions.listAll", None, None)]
+
+
+def test_get_public_settings_queries_ids_and_filters(monkeypatch):
+    client, calls = _capturing_client(monkeypatch, {"settings": [
+        {"_id": "Message_AllowEditing", "value": True},
+        {"_id": "Other", "value": 1},
+    ]})
+    result = client.get_public_settings(["Message_AllowEditing", "Message_AllowDeleting"])
+    assert result == {"Message_AllowEditing": True}
+    method, path, params, _ = calls[0]
+    assert (method, path) == ("GET", "settings.public")
+    assert params == {"_id": "Message_AllowEditing,Message_AllowDeleting"}

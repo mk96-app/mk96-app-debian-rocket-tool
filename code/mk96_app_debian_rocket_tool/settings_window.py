@@ -1,6 +1,6 @@
-"""Ventana Configuración: una sola ventana con tres pestañas (Servidores, Alertas y
-Reuniones). Servidores es la que se abre por defecto. Cada pestaña es un panel
-independiente (servers_window.py, alerts_window.py, meetings_window.py)."""
+"""Ventana Configuración: una sola ventana con cuatro pestañas (Servidores, Alertas,
+Reuniones y API local). Servidores es la que se abre por defecto. Cada pestaña es un panel
+independiente (servers_window.py, alerts_window.py, meetings_window.py, local_api_window.py)."""
 
 import gi
 
@@ -8,6 +8,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
 
 from mk96_app_debian_rocket_tool.alerts_window import AlertsWindow
+from mk96_app_debian_rocket_tool.local_api_window import LocalApiWindow
 from mk96_app_debian_rocket_tool.meetings_window import MeetingsWindow
 from mk96_app_debian_rocket_tool.servers_window import ServersWindow
 
@@ -16,16 +17,18 @@ from mk96_app_debian_rocket_tool.servers_window import ServersWindow
 # Reuniones pide el del calendario, que se ajusta a la pantalla.
 SERVERS_SIZE = (660, 560)
 ALERTS_SIZE = (660, 780)
+LOCAL_API_SIZE = ALERTS_SIZE  # session defaults moved to their own window, so it fits
 
 
-PAGES = ("servidores", "alertas", "reuniones")
+PAGES = ("servidores", "alertas", "reuniones", "api_local")
 
 
 class SettingsWindow(Gtk.Window):
-    def __init__(self, config: dict, server_callbacks, alert_callbacks, on_meetings_changed):
-        """alert_callbacks no incluye on_open_servers: lo aporta esta ventana (cambia de pestaña)."""
+    def __init__(self, config: dict, server_callbacks, alert_callbacks, on_meetings_changed, api_callbacks):
+        """alert_callbacks no incluye on_open_servers: lo aporta esta ventana (cambia de
+        pestaña)."""
         super().__init__(title="Configuración - mk96-app-debian-rocket-tool")
-        self._sizes = (SERVERS_SIZE, ALERTS_SIZE, MeetingsWindow.default_size())
+        self._sizes = (SERVERS_SIZE, ALERTS_SIZE, MeetingsWindow.default_size(), LOCAL_API_SIZE)
         self.set_default_size(*self._sizes[0])
 
         self.servers = ServersWindow(config, server_callbacks)
@@ -33,6 +36,7 @@ class SettingsWindow(Gtk.Window):
             config, {**alert_callbacks, "on_open_servers": lambda: self._notebook.set_current_page(0)}
         )
         self.meetings = MeetingsWindow(config, on_meetings_changed)
+        self.local_api = LocalApiWindow(config, api_callbacks)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.add(root)
@@ -41,6 +45,7 @@ class SettingsWindow(Gtk.Window):
             (self.servers, "Servidores"),
             (self.alerts, "Alertas"),
             (self.meetings, "Reuniones"),
+            (self.local_api, "API local"),
         ):
             self._notebook.append_page(panel, Gtk.Label(label=titulo))
         self._notebook.connect("switch-page", self._on_switch_page)
@@ -60,18 +65,30 @@ class SettingsWindow(Gtk.Window):
         self._notebook.set_current_page(0)
 
     def show_page(self, nombre: str) -> None:
-        """nombre: "servidores", "alertas" o "reuniones"."""
+        """nombre: "servidores", "alertas", "reuniones" o "api_local"."""
         self._notebook.set_current_page(PAGES.index(nombre))
 
     def set_server_status(self, servidor_id: str, status: str, detail: str | None = None) -> None:
         self.servers.set_server_status(servidor_id, status, detail)
         self.alerts.set_server_status(servidor_id, status, detail)
+        self.local_api.set_server_status(servidor_id, status, detail)
 
     def set_config(self, config: dict) -> None:
         self.alerts.set_config(config)
+        self.local_api.set_config(config)
 
     def set_known_rooms(self, servidor_id: str, rooms: list) -> None:
         self.alerts.set_known_rooms(servidor_id, rooms)
+        self.local_api.set_known_rooms(servidor_id, rooms)
+
+    def set_api_sessions(self, rows: list[tuple[str, tuple[str, str], bool, bool]]) -> None:
+        self.local_api.set_sessions(rows)
+
+    def set_api_status(self, text: str | None) -> None:
+        self.local_api.set_status(text)
+
+    def refresh_api_capabilities(self) -> None:
+        self.local_api.refresh_capabilities()
 
     def _on_switch_page(self, _notebook, _page, page_num: int) -> None:
         self.resize(*self._sizes[page_num])

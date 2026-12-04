@@ -16,12 +16,15 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk
 
 from mk96_app_debian_rocket_tool import sound_manager
+from mk96_app_debian_rocket_tool.config import CLIPBOARD_NEVER
 from mk96_app_debian_rocket_tool.dbus_utils import ServiceUnavailable, call_sync, get_proxy
 
 NOTIFICATIONS_BUS_NAME = "org.freedesktop.Notifications"
 NOTIFICATIONS_PATH = "/org/freedesktop/Notifications"
 NOTIFICATIONS_IFACE = "org.freedesktop.Notifications"
 APP_NAME = "MK96 Debian Rocket Tool"
+ROOM_GROUP_ORDER = ("c", "p", "d")
+ROOM_GROUP_LABELS = {"c": "Canales", "p": "Privados", "d": "Mensajes directos"}
 
 
 def make_action_item(label: str, callback) -> Gtk.MenuItem:
@@ -282,3 +285,120 @@ def open_sound_picker(parent: Gtk.Window, current_sonido_id: str | None, on_prev
         chosen = get_selected_sonido_id()
     dialog.destroy()
     return chosen
+
+
+def open_room_picker(parent: Gtk.Window, known_rooms: list) -> dict | None:
+    """Árbol plegable de todas las salas conocidas, agrupadas por tipo, con un
+    buscador que filtra en vivo. No hace ninguna petición nueva."""
+    dialog = Gtk.Dialog(title="Elegir sala o persona", transient_for=parent, modal=True)
+    dialog.add_buttons(
+        Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Seleccionar", Gtk.ResponseType.OK
+    )
+    dialog.set_default_size(420, 480)
+
+    search_entry = Gtk.SearchEntry()
+    search_entry.set_placeholder_text("Buscar sala o persona...")
+    dialog.get_content_area().pack_start(search_entry, False, False, 6)
+
+    # Columnas: texto a mostrar (markup), room_id (None en las filas de categoría),
+    # texto en minúsculas contra el que se compara el buscador.
+    store = Gtk.TreeStore(str, str, str)
+
+    grouped = {}
+    for room in known_rooms:
+        grouped.setdefault(room.get("tipo"), []).append(room)
+
+    for tipo in ROOM_GROUP_ORDER:
+        rooms = grouped.get(tipo, [])
+        if not rooms:
+            continue
+        label = ROOM_GROUP_LABELS[tipo]
+        category_iter = store.append(None, [f"<b>{label}</b>", None, label.lower()])
+        for room in sorted(rooms, key=lambda r: r["nombre"].lower()):
+            texto = (
+                f'{GLib.markup_escape_text(room["nombre"])}  '
+                f'<small><span foreground="#888888">({room["room_id"]})</span></small>'
+            )
+            busqueda = f'{room["nombre"]} {room["room_id"]}'.lower()
+            store.append(category_iter, [texto, room["room_id"], busqueda])
+
+    def visible_func(model, tree_iter, _data):
+        query = search_entry.get_text().strip().lower()
+        if not query:
+            return True
+        if query in model[tree_iter][2]:
+            return True
+        child = model.iter_children(tree_iter)
+        while child is not None:
+            if visible_func(model, child, _data):
+                return True
+            child = model.iter_next(child)
+        return False
+
+    filtered = store.filter_new()
+    filtered.set_visible_func(visible_func)
+
+    treeview = Gtk.TreeView(model=filtered)
+    treeview.set_headers_visible(False)
+    treeview.append_column(Gtk.TreeViewColumn("", Gtk.CellRendererText(), markup=0))
+
+    def on_search_changed(_entry):
+        filtered.refilter()
+        if search_entry.get_text().strip():
+            treeview.expand_all()
+        else:
+            treeview.collapse_all()
+
+    search_entry.connect("search-changed", on_search_changed)
+
+    scroller = Gtk.ScrolledWindow()
+    scroller.set_min_content_height(360)
+    scroller.add(treeview)
+    dialog.get_content_area().pack_start(scroller, True, True, 0)
+
+    def get_selected_room_id():
+        model, tree_iter = treeview.get_selection().get_selected()
+        if tree_iter is None:
+            return None
+        return model[tree_iter][1]
+
+    treeview.connect(
+        "row-activated",
+        lambda _tv, _path, _col: dialog.response(Gtk.ResponseType.OK)
+        if get_selected_room_id()
+        else None,
+    )
+
+    dialog.show_all()
+    response = dialog.run()
+    selected_room_id = get_selected_room_id() if response == Gtk.ResponseType.OK else None
+    dialog.destroy()
+
+    if selected_room_id is None:
+        return None
+    return next((r for r in known_rooms if r["room_id"] == selected_room_id), None)
+
+
+def copy_secret_to_clipboard(
+    secret: str, clear_after_seconds: int, clipboard=None, schedule=None
+) -> None:
+    """Main thread: puts a secret (an API token) on the clipboard and, after
+    `clear_after_seconds`, empties the clipboard if it still holds that secret, so it does
+    not linger there (CLIPBOARD_NEVER: never emptied). Whatever the user copied in between
+    is left alone. A clipboard history manager may still keep its own copy."""
+    clipboard = clipboard or Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    schedule = schedule or GLib.timeout_add_seconds
+    clipboard.set_text(secret, -1)
+    clipboard.store()
+    if clear_after_seconds == CLIPBOARD_NEVER:
+        return
+
+    def clear_if_unchanged(board, text, *_user_data) -> None:
+        if text == secret:
+            board.set_text("", -1)
+
+    def clear() -> bool:
+        clipboard.request_text(clear_if_unchanged)
+        return False
+
+    schedule(clear_after_seconds, clear)

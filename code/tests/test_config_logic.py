@@ -1,13 +1,38 @@
+import datetime
+
+import pytest
+import yaml
+
 from mk96_app_debian_rocket_tool.config import (
+    add_exposure,
+    BUILTIN_TEMPLATES,
+    add_template,
+    all_templates,
     default_config,
+    find_exposure,
     find_room_rule,
+    find_template,
     get_active_servers,
+    is_builtin_template,
+    normalize_api_local,
+    API_TTL_HOURS_OPTIONS,
+    NO_EXPIRY,
+    describe_ttl,
+    API_CLIPBOARD_SECONDS_OPTIONS,
+    CLIPBOARD_NEVER,
+    describe_clipboard_seconds,
     normalize_rule,
     normalize_server,
     parse_config,
+    remove_exposure,
+    remove_server_exposures,
+    remove_template,
     rules_for_server,
     serialize_config,
+    set_default_template,
+    set_exposure_permissions,
     set_server_active,
+    update_template,
 )
 from mk96_app_debian_rocket_tool.meetings import normalize_meeting
 
@@ -249,3 +274,355 @@ def test_serialize_and_parse_roundtrip_includes_meetings():
     )
     text = serialize_config(config)
     assert parse_config(text) == config
+
+
+def test_default_config_has_api_local_off_and_empty():
+    api = default_config()["api_local"]
+    assert api == {
+        "activa": False,
+        "ttl_horas": 8,
+        "max_mensajes_lectura": 500,
+        "portapapeles_segundos": 45,
+        "salas": [],
+        "plantillas": [],
+        "plantilla_defecto": "client-bot",
+    }
+
+
+def test_parse_config_normalizes_api_local():
+    config = parse_config(
+        "api_local:\n"
+        "  activa: true\n"
+        "  ttl_horas: 3\n"
+        "  max_mensajes_lectura: 1000\n"
+        "  salas:\n"
+        "    - servidor_id: s1\n"
+        "      room_id: r1\n"
+        "      nombre: general\n"
+    )
+    api = config["api_local"]
+    assert api["activa"] is True
+    assert api["ttl_horas"] == 8
+    assert api["max_mensajes_lectura"] == 1000
+    assert api["salas"][0]["id"]
+    assert api["salas"][0]["room_type"] == "c"
+    assert api["salas"][0]["leer"] is False
+    assert api["salas"][0]["publicar"] is False
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [None, {"ttl_horas": "x", "max_mensajes_lectura": 7, "portapapeles_segundos": 7}],
+)
+def test_normalize_api_local_invalid_values_fall_back_to_defaults(raw):
+    api = normalize_api_local(raw)
+    assert api["ttl_horas"] == 8
+    assert api["max_mensajes_lectura"] == 500
+    assert api["portapapeles_segundos"] == 45
+    assert api["activa"] is False
+
+
+@pytest.mark.parametrize("ttl", [1, 24])
+def test_normalize_api_local_keeps_valid_ttl(ttl):
+    assert normalize_api_local({"ttl_horas": ttl})["ttl_horas"] == ttl
+
+
+def test_ttl_options_and_labels():
+    assert API_TTL_HOURS_OPTIONS == (1, 4, 8, 24, 168, 720, 2160, 8760, NO_EXPIRY)
+    assert NO_EXPIRY == 0
+    assert [describe_ttl(hours) for hours in API_TTL_HOURS_OPTIONS] == [
+        "1 h", "4 h", "8 h", "1 día", "1 semana", "1 mes", "1 trimestre", "1 año",
+        "Sin caducidad",
+    ]
+
+
+def test_clipboard_options_and_labels():
+    assert API_CLIPBOARD_SECONDS_OPTIONS == (15, 30, 45, 60, 120, 300, CLIPBOARD_NEVER)
+    assert CLIPBOARD_NEVER == 0
+    assert [describe_clipboard_seconds(s) for s in API_CLIPBOARD_SECONDS_OPTIONS] == [
+        "15 s", "30 s", "45 s", "1 min", "2 min", "5 min", "Nunca",
+    ]
+
+
+@pytest.mark.parametrize(
+    "stored, expected", [(15, 15), (0, 0), (300, 300), (46, 45), ("x", 45), (False, 45), (True, 45)]
+)
+def test_clipboard_seconds_load(stored, expected):
+    assert normalize_api_local({"portapapeles_segundos": stored})["portapapeles_segundos"] == expected
+
+
+@pytest.mark.parametrize("stored, expected", [(24, 24), (0, 0), (8760, 8760), (5, 8), ("x", 8), (False, 8), (True, 8)])
+def test_old_ttl_values_load(stored, expected):
+    assert normalize_api_local({"ttl_horas": stored})["ttl_horas"] == expected
+
+
+def test_add_exposure_is_idempotent_per_room():
+    config = default_config()
+    room = {"room_id": "r1", "nombre": "general", "tipo": "p", "descripcion": ""}
+    first = add_exposure(config, "s1", room)
+    second = add_exposure(config, "s1", room)
+    assert len(config["api_local"]["salas"]) == 1
+    assert second is first
+    assert first["leer"] is False and first["publicar"] is False
+    assert first["room_type"] == "p"
+    assert first["nombre"] == "general"
+
+
+def test_remove_and_set_permissions():
+    config = default_config()
+    room = {"room_id": "r1", "nombre": "general", "tipo": "c", "descripcion": ""}
+    exposure = add_exposure(config, "s1", room)
+    set_exposure_permissions(config, exposure["id"], {"leer": True, "publicar": False})
+    found = find_exposure(config, exposure["id"])
+    assert found["leer"] is True and found["publicar"] is False
+    remove_exposure(config, exposure["id"])
+    assert find_exposure(config, exposure["id"]) is None
+    assert config["api_local"]["salas"] == []
+
+
+@pytest.mark.parametrize("value", ["false", 1, None])
+def test_normalize_exposure_non_boolean_permissions_are_denied(value):
+    from mk96_app_debian_rocket_tool.config import normalize_exposure
+
+    exposure = normalize_exposure(
+        {"servidor_id": "s1", "room_id": "r1", "leer": value, "publicar": value}
+    )
+    assert exposure["leer"] is False
+    assert exposure["publicar"] is False
+
+
+def test_remove_server_exposures_only_drops_that_server():
+    config = default_config()
+    room = {"room_id": "r1", "nombre": "general", "tipo": "c", "descripcion": ""}
+    add_exposure(config, "s1", room)
+    keep = add_exposure(config, "s2", room)
+    remove_server_exposures(config, "s1")
+    assert config["api_local"]["salas"] == [keep]
+
+
+@pytest.mark.parametrize("value", ["false", 1, None])
+def test_normalize_api_local_activa_must_be_boolean_true(value):
+    assert normalize_api_local({"activa": value})["activa"] is False
+
+
+def test_builtin_templates_always_present_and_first():
+    custom = {"id": "a", "nombre": "Mine", "texto": "m "}
+    for raw in ({}, {"plantillas": [custom]}, {"plantillas": 5}, {"plantillas": []}):
+        merged = all_templates(normalize_api_local(raw))
+        assert merged[: len(BUILTIN_TEMPLATES)] == [
+            {"id": "client-bot", "nombre": "Client", "texto": "🤖 [{cliente}] "},
+            {"id": "bot", "nombre": "Bot", "texto": "🤖 "},
+            {"id": "client", "nombre": "Simple", "texto": "[{cliente}] "},
+            {"id": "client-bold", "nombre": "Negrita", "texto": "*{cliente}:* "},
+            {"id": "auto", "nombre": "Auto", "texto": "⚙️ [{cliente}] "},
+            {"id": "notice", "nombre": "Aviso", "texto": "📢 "},
+        ]
+    assert all_templates(normalize_api_local({"plantillas": [custom]}))[len(BUILTIN_TEMPLATES):] == [
+        custom
+    ]
+    assert normalize_api_local({"plantillas": 5})["plantillas"] == []
+    # Fresh copies: mutating the merged list never alters the constants.
+    all_templates({})[0]["texto"] = "x"
+    assert BUILTIN_TEMPLATES[0]["texto"] == "🤖 [{cliente}] "
+
+
+def test_missing_default_is_client_bot():
+    assert normalize_api_local({})["plantilla_defecto"] == "client-bot"
+    assert normalize_api_local(None)["plantilla_defecto"] == "client-bot"
+    assert normalize_api_local({"plantilla_defecto": None})["plantilla_defecto"] is None
+
+
+@pytest.mark.parametrize("old, new", [("robot-cliente", "client-bot"), ("robot", "bot")])
+def test_old_default_ids_are_mapped(old, new):
+    assert normalize_api_local({"plantilla_defecto": old})["plantilla_defecto"] == new
+
+
+def test_stored_entries_with_builtin_or_old_ids_are_dropped():
+    api = normalize_api_local(
+        {
+            "plantillas": [
+                {"id": "bot", "nombre": "Hacked", "texto": "x"},
+                {"id": "client-bot", "nombre": "Hacked", "texto": "x"},
+                {"id": "robot", "nombre": "Old", "texto": "x"},
+                {"id": "robot-cliente", "nombre": "Old", "texto": "x"},
+                {"id": "mine", "nombre": "Mine", "texto": "m"},
+            ],
+        }
+    )
+    assert api["plantillas"] == [{"id": "mine", "nombre": "Mine", "texto": "m"}]
+
+
+def test_builtin_templates_cannot_be_edited_or_removed():
+    config = default_config()
+    for template_id in ("client-bot", "bot"):
+        assert is_builtin_template(template_id)
+        with pytest.raises(ValueError):
+            update_template(config, template_id, "x", "y")
+        with pytest.raises(ValueError):
+            remove_template(config, template_id)
+    assert not is_builtin_template("other")
+    assert find_template(config, "bot")["nombre"] == "Bot"
+    assert config["api_local"]["plantilla_defecto"] == "client-bot"
+
+
+def test_empty_custom_list_stays_empty():
+    api = normalize_api_local({"plantillas": [], "plantilla_defecto": "x"})
+    assert api["plantillas"] == []
+    assert api["plantilla_defecto"] is None
+
+
+def test_template_missing_keys_is_dropped():
+    api = normalize_api_local(
+        {
+            "plantillas": [
+                {"id": "a", "nombre": "ok", "texto": "t"},
+                {"id": "b", "nombre": "no text"},
+                {"id": "c", "texto": "no name"},
+                {"id": "d", "nombre": 1, "texto": "t"},
+                {"id": "e", "nombre": "n", "texto": None},
+                "garbage",
+            ],
+            "plantilla_defecto": "a",
+        }
+    )
+    assert api["plantillas"] == [{"id": "a", "nombre": "ok", "texto": "t"}]
+    assert api["plantilla_defecto"] == "a"
+
+
+def test_template_without_id_gets_one():
+    api = normalize_api_local({"plantillas": [{"nombre": "n", "texto": "t"}]})
+    assert api["plantillas"][0]["id"]
+
+
+def test_dangling_default_becomes_none():
+    api = normalize_api_local(
+        {"plantillas": [{"id": "a", "nombre": "n", "texto": "t"}], "plantilla_defecto": "gone"}
+    )
+    assert api["plantilla_defecto"] is None
+
+
+def test_remove_default_template_clears_default():
+    config = default_config()
+    template = add_template(config, "Mine", "m ")
+    set_default_template(config, template["id"])
+    remove_template(config, template["id"])
+    assert find_template(config, template["id"]) is None
+    assert config["api_local"]["plantilla_defecto"] is None
+    assert config["api_local"]["plantillas"] == []
+
+
+def test_add_update_remove_template():
+    config = default_config()
+    template = add_template(config, "Mine", "[{cliente}] ")
+    assert find_template(config, template["id"]) == template
+    update_template(config, template["id"], "Renamed", "x ")
+    assert find_template(config, template["id"])["nombre"] == "Renamed"
+    assert find_template(config, template["id"])["texto"] == "x "
+    set_default_template(config, template["id"])
+    assert config["api_local"]["plantilla_defecto"] == template["id"]
+    set_default_template(config, None)
+    assert config["api_local"]["plantilla_defecto"] is None
+    remove_template(config, template["id"])
+    assert find_template(config, template["id"]) is None
+    update_template(config, "missing", "a", "b")
+
+
+@pytest.mark.parametrize(
+    "api_local",
+    [
+        {"plantillas": 5},
+        {"plantillas": "robot"},
+        {"plantillas": [{"id": 1, "nombre": "a", "texto": "t"}]},
+        {"plantillas": [{"id": True, "nombre": "a", "texto": "t"}]},
+        {"plantillas": [{"id": datetime.date(2026, 1, 1), "nombre": "a", "texto": "t"}]},
+        {"plantillas": [{"id": ["x"], "nombre": "a", "texto": "t"}]},
+        {"plantillas": [{"id": "", "nombre": "a", "texto": "t"}]},
+        {"plantilla_defecto": ["x"]},
+        {
+            "plantillas": [
+                {"id": "dup", "nombre": "a", "texto": "t"},
+                {"id": "dup", "nombre": "b", "texto": "u"},
+            ],
+            "plantilla_defecto": "dup",
+        },
+    ],
+)
+def test_parse_config_hand_edited_templates_never_crash(api_local):
+    text = yaml.safe_dump({"api_local": api_local})
+    section = parse_config(text)["api_local"]
+    ids = [t["id"] for t in all_templates(section)]
+    assert all(isinstance(i, str) and i for i in ids)
+    assert len(ids) == len(set(ids))
+    default = section["plantilla_defecto"]
+    assert default is None or default in ids
+
+
+NEW_PERMISSION_KEYS = ("editar", "borrar", "limpiar")
+
+
+def test_old_exposure_loads_new_permissions_false():
+    raw = yaml.safe_dump(
+        {
+            "api_local": {
+                "salas": [
+                    {
+                        "id": "e1",
+                        "servidor_id": "s1",
+                        "room_id": "r1",
+                        "nombre": "general",
+                        "leer": True,
+                        "publicar": True,
+                    }
+                ]
+            }
+        }
+    )
+    exposure = parse_config(raw)["api_local"]["salas"][0]
+    assert exposure["leer"] is True and exposure["publicar"] is True
+    assert all(exposure[key] is False for key in NEW_PERMISSION_KEYS)
+
+
+@pytest.mark.parametrize(
+    "value, expected", [(True, True), (False, False), ("true", False), (1, False), (None, False)]
+)
+def test_new_permission_flags_strict_booleans(value, expected):
+    from mk96_app_debian_rocket_tool.config import normalize_exposure
+
+    exposure = normalize_exposure(
+        {"servidor_id": "s1", "room_id": "r1", **{key: value for key in NEW_PERMISSION_KEYS}}
+    )
+    assert all(exposure[key] is expected for key in NEW_PERMISSION_KEYS)
+
+
+def test_new_permission_flags_survive_a_save_and_load():
+    config = default_config()
+    exposure = add_exposure(config, "s1", {"room_id": "r1", "nombre": "general", "tipo": "c"})
+    assert all(exposure[key] is False for key in NEW_PERMISSION_KEYS)
+    set_exposure_permissions(config, exposure["id"], {"editar": True, "limpiar": True})
+    loaded = parse_config(serialize_config(config))["api_local"]["salas"][0]
+    assert {key: loaded[key] for key in ("leer", "publicar", *NEW_PERMISSION_KEYS)} == {
+        "leer": False,
+        "publicar": False,
+        "editar": True,
+        "borrar": False,
+        "limpiar": True,
+    }
+
+
+def test_set_exposure_permissions_only_changes_given_flags():
+    config = default_config()
+    exposure = add_exposure(config, "s1", {"room_id": "r1", "nombre": "general", "tipo": "c"})
+    set_exposure_permissions(config, exposure["id"], {"borrar": True})
+    set_exposure_permissions(config, exposure["id"], {"leer": True, "publicar": False})
+    assert exposure["borrar"] is True and exposure["leer"] is True
+
+
+@pytest.mark.parametrize(
+    "flags", [{"admin": True}, {"Leer": True}, {"editar": 1}, {"borrar": "true"}]
+)
+def test_set_exposure_permissions_rejects_unknown_keys_and_non_booleans(flags):
+    config = default_config()
+    exposure = add_exposure(config, "s1", {"room_id": "r1", "nombre": "general", "tipo": "c"})
+    with pytest.raises(ValueError):
+        set_exposure_permissions(config, exposure["id"], flags)
+    assert all(exposure[key] is False for key in ("leer", "publicar", *NEW_PERMISSION_KEYS))

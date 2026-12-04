@@ -14,7 +14,7 @@ from gi.repository import GLib, Gtk
 
 from mk96_app_debian_rocket_tool import autostart, secret_store
 from mk96_app_debian_rocket_tool.async_utils import run_in_thread
-from mk96_app_debian_rocket_tool.config import normalize_server
+from mk96_app_debian_rocket_tool.config import normalize_server, remove_server_exposures
 from mk96_app_debian_rocket_tool.gtk_helpers import show_error_dialog
 from mk96_app_debian_rocket_tool.rest_client import (
     RestApiError,
@@ -444,6 +444,7 @@ class ServersWindow(Gtk.Box):
         self._config["reglas"] = [
             r for r in self._config["reglas"] if r["servidor_id"] != servidor_id
         ]
+        remove_server_exposures(self._config, servidor_id)
         self._server_status.pop(servidor_id, None)
         self._callbacks["on_config_changed"](self._config)
         self._selected_server_id = None

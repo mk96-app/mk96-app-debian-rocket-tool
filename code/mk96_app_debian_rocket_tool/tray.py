@@ -1,9 +1,10 @@
 """Icono de bandeja (AyatanaAppIndicator3) con el estado de conexión, las notificaciones
-especiales recientes, los avisos de reuniones (pendientes y próximas) y el acceso a las
-ventana de configuración (servidores, alertas y reuniones).
+especiales recientes, los avisos de reuniones (pendientes y próximas), las sesiones de la
+API local y el acceso a las ventana de configuración (servidores, alertas y reuniones).
 """
 
 import os
+from collections.abc import Callable
 
 import gi
 
@@ -18,6 +19,13 @@ APP_ID = "mk96-app-debian-rocket-tool"
 ICON_NAME = "mk96-app-debian-rocket-tool-symbolic"
 ICONS_DIR = os.path.join(os.path.dirname(__file__), "icons")
 MAX_RECENT_ITEMS = 10
+REVOKE_ALL_LABEL = "Revocar todas"
+REVOKE_LABEL = "Revocar"
+RENEW_LABEL = "Renovar"
+COPY_TOKEN_LABEL = "Copiar token"
+NEW_SESSION_LABEL = "Nueva sesión..."
+API_MENU_LABEL = "API"
+CONFIGURE_API_LABEL = "⚙ Configurar API..."
 
 
 def add_to_recent(recent: list, etiqueta: str, rid: str, max_items: int = MAX_RECENT_ITEMS) -> list:
@@ -67,6 +75,22 @@ def build_status_lines(connections: list) -> list:
     return lines
 
 
+def build_api_menu_rows(rows: list[tuple[str, str, bool]], visible: bool) -> list[str]:
+    """Labels of the top-level "API" menu. rows: (session_id, label, can_renew). Per
+    session its label, "Copiar token", "Renovar" (only when can_renew, i.e. it has an
+    expiry) and "Revocar"; then "Nueva sesión...", "Revocar todas" and the shortcut to the
+    API settings. With the API off (not visible) only the shortcut remains."""
+    if not visible:
+        return [CONFIGURE_API_LABEL]
+    labels: list[str] = []
+    for _session_id, label, can_renew in rows:
+        labels += [label, COPY_TOKEN_LABEL]
+        if can_renew:
+            labels.append(RENEW_LABEL)
+        labels.append(REVOKE_LABEL)
+    return labels + [NEW_SESSION_LABEL, REVOKE_ALL_LABEL, CONFIGURE_API_LABEL]
+
+
 class Tray:
     def __init__(
         self,
@@ -94,6 +118,14 @@ class Tray:
         self._on_toggle_rule = None
         self._pending_meetings = []  # avisos disparados sin descartar: {id, titulo, enlace}
         self._upcoming_meetings = []  # próximas 1-3, solo informativas: {id, titulo, hora_texto}
+        # (session_id, label, can_renew) of local API sessions
+        self._api_rows: list[tuple[str, str, bool]] = []
+        self._api_visible = False
+        self._on_revoke_api_session: Callable[[str], None] | None = None
+        self._on_revoke_all_api_sessions: Callable[[], None] | None = None
+        self._on_copy_api_token: Callable[[str], None] | None = None
+        self._on_renew_api_session: Callable[[str], None] | None = None
+        self._on_new_api_session: Callable[[], None] | None = None
 
         self._menu = Gtk.Menu()
         self._indicator = AyatanaAppIndicator3.Indicator.new(
@@ -160,6 +192,81 @@ class Tray:
             return
         self._upcoming_meetings = upcoming
         self.rebuild_menu()
+
+    def set_api_sessions(
+        self,
+        rows: list[tuple[str, str, bool, bool]],
+        on_revoke: Callable[[str], None],
+        on_revoke_all: Callable[[], None],
+        on_copy_token: Callable[[str], None],
+        on_renew: Callable[[str], None],
+        on_new_session: Callable[[], None],
+        visible: bool,
+    ) -> None:
+        """Local API sessions (rows: (session_id, label, can_renew)). Called on every
+        scheduler tick, so the menu is only rebuilt when something changed."""
+        self._on_revoke_api_session = on_revoke
+        self._on_revoke_all_api_sessions = on_revoke_all
+        self._on_copy_api_token = on_copy_token
+        self._on_renew_api_session = on_renew
+        self._on_new_api_session = on_new_session
+        if (rows, visible) == (self._api_rows, self._api_visible):
+            return
+        self._api_rows = list(rows)
+        self._api_visible = visible
+        self.rebuild_menu()
+
+    def _build_api_item(self) -> Gtk.MenuItem:
+        """The top-level "API" menu (see build_api_menu_rows). With no sessions it still
+        offers "Nueva sesión..."; "Revocar todas" is shown but disabled. With the API off
+        it only holds the shortcut to its settings."""
+        api_item = Gtk.MenuItem(label=API_MENU_LABEL)
+        api_submenu = Gtk.Menu()
+        configure_item = make_action_item(
+            CONFIGURE_API_LABEL, lambda: self._on_open_settings("api_local")
+        )
+        if not self._api_visible:
+            api_submenu.append(configure_item)
+            api_item.set_submenu(api_submenu)
+            return api_item
+        for session_id, label, can_renew in self._api_rows:
+            session_item = Gtk.MenuItem(label=label)
+            session_submenu = Gtk.Menu()
+            session_submenu.append(
+                make_action_item(
+                    COPY_TOKEN_LABEL,
+                    lambda session_id=session_id: self._on_copy_api_token(session_id),
+                )
+            )
+            if can_renew:
+                session_submenu.append(
+                    make_action_item(
+                        RENEW_LABEL,
+                        lambda session_id=session_id: self._on_renew_api_session(session_id),
+                    )
+                )
+            session_submenu.append(
+                make_action_item(
+                    REVOKE_LABEL,
+                    lambda session_id=session_id: self._on_revoke_api_session(session_id),
+                )
+            )
+            session_item.set_submenu(session_submenu)
+            api_submenu.append(session_item)
+        if self._api_rows:
+            api_submenu.append(Gtk.SeparatorMenuItem())
+        api_submenu.append(
+            make_action_item(NEW_SESSION_LABEL, lambda: self._on_new_api_session())
+        )
+        revoke_all_item = make_action_item(
+            REVOKE_ALL_LABEL, lambda: self._on_revoke_all_api_sessions()
+        )
+        revoke_all_item.set_sensitive(bool(self._api_rows))
+        api_submenu.append(revoke_all_item)
+        api_submenu.append(Gtk.SeparatorMenuItem())
+        api_submenu.append(configure_item)
+        api_item.set_submenu(api_submenu)
+        return api_item
 
     def rebuild_menu(self) -> None:
         for child in self._menu.get_children():
@@ -246,6 +353,7 @@ class Tray:
         )
         meetings_item.set_submenu(meetings_submenu)
         self._menu.append(meetings_item)
+        self._menu.append(self._build_api_item())
         self._menu.append(Gtk.SeparatorMenuItem())
 
         tools_item = Gtk.MenuItem(label="Herramientas")

@@ -2,26 +2,74 @@
 conexiones a Rocket.Chat (puede haber varios servidores conectados a la vez, cada uno con
 su propio polling), conectando el motor de reglas con el sonido y las notificaciones.
 También arranca el planificador de avisos de reuniones, independiente de la conexión a
-Rocket.Chat.
+Rocket.Chat. Si está activada, sirve además la API local (socket Unix) y pide con un
+diálogo la aprobación de cada sesión y la confirmación de cada limpieza de sala.
 
 Las peticiones de red nunca se hacen en el hilo de GTK: el polling usa su propio hilo
 (ver poller.py) y el resto de acciones pasan por async_utils.run_in_thread."""
 
+import copy
 import logging
 import os
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime
+from urllib.parse import urlsplit
 
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
 
 from mk96_app_debian_rocket_tool import config as config_module
 from mk96_app_debian_rocket_tool import gtk_helpers, secret_store
 from mk96_app_debian_rocket_tool import meetings as meetings_module
+from mk96_app_debian_rocket_tool.api_approval_dialog import (
+    DECISION_DENIED,
+    DECISION_TIMEOUT,
+    ApprovalDialog,
+)
 from mk96_app_debian_rocket_tool.async_utils import run_in_thread
 from mk96_app_debian_rocket_tool.chat_window import ChatWindow
-from mk96_app_debian_rocket_tool.gtk_helpers import notify_error, notify_message
+from mk96_app_debian_rocket_tool.clean_confirm_dialog import (
+    DECISION_DENIED as CLEAN_DENIED,
+    DECISION_TIMEOUT as CLEAN_TIMEOUT,
+    CleanConfirmDialog,
+)
+from mk96_app_debian_rocket_tool.gtk_helpers import (
+    copy_secret_to_clipboard,
+    notify_error,
+    notify_message,
+)
+from mk96_app_debian_rocket_tool.local_api_routes import (
+    ApiRequest,
+    ApiResponse,
+    HistoryPage,
+    ApprovalRequest,
+    CleanRequest,
+    LocalApiRoutes,
+    RoomUnavailable,
+)
+from mk96_app_debian_rocket_tool.local_api_server import (
+    PREPARE_IN_USE,
+    LocalApiServer,
+    prepare_socket_path,
+    socket_path,
+)
+from mk96_app_debian_rocket_tool.local_api_sessions import (
+    Grant,
+    MANUAL_PROGRAM,
+    LoginGuard,
+    PostRateLimiter,
+    SessionOptions,
+    SessionStore,
+    available_permissions,
+    utc_now,
+)
+from mk96_app_debian_rocket_tool.local_api_window import describe_session, describe_session_short
+from mk96_app_debian_rocket_tool.manual_session_dialog import NewSessionDialog
 from mk96_app_debian_rocket_tool.meeting_scheduler import MeetingScheduler
 from mk96_app_debian_rocket_tool.notifier import notify_meeting_reminder, notify_special_message
 from mk96_app_debian_rocket_tool.poller import Poller
@@ -31,11 +79,18 @@ from mk96_app_debian_rocket_tool.quiet_hours import (
     quiet_status_text,
     silence_until,
 )
+from mk96_app_debian_rocket_tool.rc_capabilities import (
+    ServerSnapshot,
+    exposure_capabilities,
+    fetch_server_snapshot,
+)
 from mk96_app_debian_rocket_tool.rest_client import (
     PRESENCE_STATUSES,
+    AuthError,
     RestApiError,
     RestClient,
     is_insecure_url,
+    parse_api_messages,
 )
 from mk96_app_debian_rocket_tool.rules import match_rule, rooms_to_mark_read
 from mk96_app_debian_rocket_tool.settings_window import SettingsWindow
@@ -48,6 +103,159 @@ from mk96_app_debian_rocket_tool.tray import Tray, build_status_lines
 
 log = logging.getLogger(__name__)
 
+# A bit longer than the dialog's own 60 s auto-deny, so the dialog normally decides.
+APPROVAL_WAIT_S = 65
+# Same margin over the clean popup's own 60 s auto-cancel.
+CLEAN_WAIT_S = 65
+SESSIONS_PATH = "/v1/sessions"
+SESSION_WRITE_METHODS = ("POST", "DELETE")
+API_STATUS_NO_RUNTIME_DIR = "No se puede iniciar: falta XDG_RUNTIME_DIR."
+API_STATUS_NOT_RUNNING = "La API local no está en marcha."
+API_STATUS_IN_USE = "No se puede iniciar: otra instancia de la aplicación ya usa el socket."
+API_STATUS_SOCKET_ERROR = "No se puede iniciar el socket: {}"
+# How often what the Rocket.Chat user may do (roles, permissions, settings) is re-read.
+CAPABILITIES_REFRESH_S = 15 * 60
+
+
+def _get_clipboard() -> Gtk.Clipboard:
+    return Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+
+
+def changes_sessions(request: ApiRequest) -> bool:
+    """True for requests that may create or end a session (login and logout), after
+    which the session lists in the tray and the settings tab must be refreshed."""
+    path = urlsplit(request.path).path
+    is_sessions_path = path == SESSIONS_PATH or path.startswith(SESSIONS_PATH + "/")
+    return request.method in SESSION_WRITE_METHODS and is_sessions_path
+
+
+class ConnectionRoomService:
+    """`RoomService` of the local API backed by the app's Rocket.Chat connections.
+
+    Runs on request threads: `get_connection(servidor_id)` returns the connection dict
+    ({"rest_client", "connected", ...}) or None. A missing or disconnected server, or
+    rejected credentials, raise `RoomUnavailable`; other `RestApiError`s propagate."""
+
+    def __init__(self, get_connection: Callable[[str], dict | None]) -> None:
+        self._get_connection = get_connection
+
+    def _client(self, exposure: dict) -> RestClient:
+        connection = self._get_connection(exposure["servidor_id"])
+        if connection is None or not connection["connected"]:
+            raise RoomUnavailable(f"server {exposure['servidor_id']} is not connected")
+        return connection["rest_client"]
+
+    def history(self, exposure: dict, count: int, latest: str | None) -> HistoryPage:
+        client = self._client(exposure)
+        try:
+            raw = client.history_before(exposure["room_id"], exposure["room_type"], count, latest)
+        except AuthError as err:
+            raise RoomUnavailable("Rocket.Chat rejected the credentials") from err
+        # The cursor comes from the raw page, before system messages are dropped. Rocket.Chat
+        # caps `count` (Max Record Amount), so a short page does not mean the end: only an
+        # empty page does.
+        next_latest = raw[-1]["ts"] if raw else None
+        return HistoryPage(items=parse_api_messages(raw), next_latest=next_latest)
+
+    def post(self, exposure: dict, text: str) -> dict:
+        client = self._client(exposure)
+        try:
+            return client.send_message(exposure["room_id"], text)
+        except AuthError as err:
+            raise RoomUnavailable("Rocket.Chat rejected the credentials") from err
+
+    def edit(self, exposure: dict, message_id: str, text: str) -> dict:
+        client = self._client(exposure)
+        try:
+            return client.update_message(exposure["room_id"], message_id, text)
+        except AuthError as err:
+            raise RoomUnavailable("Rocket.Chat rejected the credentials") from err
+
+    def delete(self, exposure: dict, message_id: str) -> None:
+        client = self._client(exposure)
+        try:
+            client.delete_message(exposure["room_id"], message_id)
+        except AuthError as err:
+            raise RoomUnavailable("Rocket.Chat rejected the credentials") from err
+
+    def clean(self, exposure: dict, oldest: str, latest: str, exclude_pinned: bool) -> None:
+        client = self._client(exposure)
+        try:
+            client.clean_history(exposure["room_id"], oldest, latest, exclude_pinned)
+        except AuthError as err:
+            raise RoomUnavailable("Rocket.Chat rejected the credentials") from err
+
+
+@dataclass
+class PendingApproval:
+    """One login waiting for the owner, shared by the request thread that waits and the
+    main thread that shows the dialog. The first of `resolve` (a decision) and `abandon`
+    (the waiter gave up) wins; a decision after giving up grants nothing.
+
+    `generation` is the API run the request belongs to: a dialog queued before the API
+    was stopped must not open afterwards."""
+
+    request: ApprovalRequest
+    generation: int
+    api_settings: dict  # `api_local` snapshot (deep copy) taken on the request thread
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    decided: threading.Event = field(default_factory=threading.Event)
+    result: tuple[str, dict[str, Grant], SessionOptions | None] = (DECISION_TIMEOUT, {}, None)
+    abandoned: bool = False
+    dialog: ApprovalDialog | None = None  # main thread only
+    dialog_done: bool = False  # main thread only: the dialog already called on_done
+
+    def resolve(
+        self,
+        decision: str,
+        grants: dict[str, Grant],
+        options: SessionOptions | None = None,
+    ) -> None:
+        with self.lock:
+            if self.abandoned or self.decided.is_set():
+                return
+            self.result = (decision, grants, options)
+            self.decided.set()
+
+    def abandon(self) -> bool:
+        """Gives up waiting; False when a decision had already arrived."""
+        with self.lock:
+            if self.decided.is_set():
+                return False
+            self.abandoned = True
+            return True
+
+
+@dataclass
+class PendingClean:
+    """One clean waiting for the owner's confirmation, shared like `PendingApproval` by
+    the request thread that waits and the main thread that shows the popup. The first of
+    `resolve` and `abandon` wins, so a confirmation after giving up deletes nothing."""
+
+    request: CleanRequest
+    generation: int  # API run of the request; a stopped run never opens the popup
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    decided: threading.Event = field(default_factory=threading.Event)
+    result: str = CLEAN_TIMEOUT
+    abandoned: bool = False
+    dialog: CleanConfirmDialog | None = None  # main thread only
+    dialog_done: bool = False  # main thread only: the popup already called on_done
+
+    def resolve(self, decision: str) -> None:
+        with self.lock:
+            if self.abandoned or self.decided.is_set():
+                return
+            self.result = decision
+            self.decided.set()
+
+    def abandon(self) -> bool:
+        """Gives up waiting; False when a decision had already arrived."""
+        with self.lock:
+            if self.decided.is_set():
+                return False
+            self.abandoned = True
+            return True
+
 
 class Application:
     def __init__(self):
@@ -59,6 +267,28 @@ class Application:
         self._settings_window = None
         self._chat_windows = {}
 
+        # Local API. Request threads only read the `api_local` snapshot (under the lock),
+        # the session store and `_connections`; they never touch GTK or `_config`.
+        self._api_lock = threading.Lock()
+        self._api_snapshot = copy.deepcopy(self._config["api_local"])
+        self._api_enabled = False  # last seen value of api_local.activa
+        self._api_server: LocalApiServer | None = None
+        # Fresh store per start, so a login approved while stopping cannot survive.
+        self._api_sessions: SessionStore | None = None
+        self._new_session_dialog: NewSessionDialog | None = None
+        self._api_status: str | None = None  # error shown in the tab, None when fine
+        self._api_rows: list[tuple[str, tuple[str, str], bool]] = []
+        self._pending_approval: PendingApproval | None = None
+        self._pending_clean: PendingClean | None = None  # clean popup on screen
+        # Bumped on every stop, so approvals queued by a stopped run are refused.
+        self._api_generation = 0
+        # What the Rocket.Chat user may do, per server. Request threads only read it:
+        # the main thread never mutates the dict, it assigns a new one (see
+        # _refresh_capabilities), so a reader always sees one complete snapshot.
+        self._rc_snapshots: dict[str, ServerSnapshot] = {}
+        self._rc_fetching: set[str] = set()  # main thread only: fetches in flight
+        GLib.timeout_add_seconds(CAPABILITIES_REFRESH_S, self._on_capabilities_timer)
+
         self._tray = Tray(
             self._open_settings,
             self._open_chat,
@@ -68,6 +298,9 @@ class Application:
             self._open_sounds_folder,
             self._set_quiet,
         )
+        if self._config["api_local"]["activa"]:
+            self._api_enabled = True
+            self._start_local_api()
 
         self._meeting_scheduler = MeetingScheduler(
             lambda: self._config["reuniones"], self._on_meeting_due, self._on_scheduler_tick
@@ -172,6 +405,8 @@ class Application:
             connection["username"] if connected else connection["error"],
         )
         self._update_tray_connection()
+        if connected:
+            self._refresh_capabilities(servidor_id)
         if not connected:
             notify_error(
                 f"Sin conexión con {self._server_name(servidor_id)}",
@@ -240,6 +475,63 @@ class Application:
                 self._settings_window.set_known_rooms(servidor_id, rooms)
 
         run_in_thread(connection["rest_client"].list_rooms, done)
+
+    # -- What the Rocket.Chat user may do (local API permissions) ----------------------
+
+    def _capabilities_for(self, exposure: dict) -> frozenset[str]:
+        """`CapabilitiesFn` of the local API. Any thread (request threads included): it
+        only reads the current snapshot, never the network, GTK or the config."""
+        snapshot = self._rc_snapshots.get(exposure["servidor_id"])
+        return exposure_capabilities(snapshot, exposure["room_id"])
+
+    def _refresh_capabilities(self, servidor_id: str) -> None:
+        """Main thread: re-reads the server's roles, permissions and subscriptions on a
+        worker thread. Skipped while a fetch for that server is in flight. A failure keeps
+        the last snapshot (or none: then READ and POST only)."""
+        connection = self._connections.get(servidor_id)
+        if connection is None or servidor_id in self._rc_fetching:
+            return
+        self._rc_fetching.add(servidor_id)
+        client = connection["rest_client"]
+
+        def done(snapshot: ServerSnapshot | None, error: Exception | None) -> None:
+            # Main thread (run_in_thread delivers through GLib.idle_add).
+            self._rc_fetching.discard(servidor_id)
+            if error is not None:
+                # Type only: the message may carry the server URL or response text.
+                log.warning(
+                    "Rocket.Chat permissions of server %s not refreshed (%s); keeping the "
+                    "last known",
+                    servidor_id,
+                    type(error).__name__,
+                )
+                return
+            if self._rc_snapshots.get(servidor_id) == snapshot:
+                return
+            self._rc_snapshots = {**self._rc_snapshots, servidor_id: snapshot}
+            log.info("Rocket.Chat permissions of server %s updated", servidor_id)
+            self._on_capabilities_changed()
+
+        run_in_thread(lambda: fetch_server_snapshot(client), done)
+
+    def _refresh_all_capabilities(self) -> None:
+        for servidor_id, connection in self._connections.items():
+            if connection["connected"]:
+                self._refresh_capabilities(servidor_id)
+
+    def _on_capabilities_timer(self) -> bool:
+        self._refresh_all_capabilities()
+        return GLib.SOURCE_CONTINUE
+
+    def _on_capabilities_changed(self) -> None:
+        """Main thread: redraws every rooms grid on screen with the new snapshot."""
+        if self._settings_window is not None:
+            self._settings_window.refresh_api_capabilities()
+        if self._new_session_dialog is not None:
+            self._new_session_dialog.refresh_capabilities()
+        pending = self._pending_approval
+        if pending is not None and pending.dialog is not None and not pending.dialog_done:
+            pending.dialog.refresh_capabilities()
 
     # -- Eventos de Rocket.Chat ------------------------------------------------------
 
@@ -398,6 +690,11 @@ class Application:
     def _on_scheduler_tick(self) -> None:
         self._refresh_upcoming_meetings()
         self._refresh_quiet_state()
+        if self._api_sessions is not None:
+            self._api_sessions.prune_expired()
+        # Refreshed even when nothing was pruned: a request with an expired token also
+        # drops its session; unchanged lists are not redrawn.
+        self._refresh_api_sessions()
 
     def _refresh_upcoming_meetings(self) -> None:
         ahora = datetime.now()
@@ -426,7 +723,7 @@ class Application:
     # -- Ventana de configuración ------------------------------------------------------
 
     def _open_settings(self, pagina: str | None = None) -> None:
-        """pagina: pestaña a mostrar ("servidores", "alertas" o "reuniones"); sin ella, la
+        """pagina: pestaña a mostrar ("servidores", "alertas", "reuniones" o "api_local"); sin ella, la
         ventana se abre en Servidores y, si ya estaba abierta, se deja como está."""
         if self._settings_window is None:
             server_callbacks = {
@@ -436,11 +733,26 @@ class Application:
                 "on_delete_server": self._delete_server,
             }
             alert_callbacks = {"on_config_changed": self._on_config_changed}
+            api_callbacks = {
+                "on_config_changed": self._on_config_changed,
+                "on_revoke": self._revoke_api_session,
+                "on_new_session": self._open_new_session_dialog,
+                "on_copy_token": self._copy_session_token,
+                "on_renew": self._renew_api_session,
+                "capabilities_for": self._capabilities_for,
+                "on_opened": self._refresh_all_capabilities,
+            }
             self._settings_window = SettingsWindow(
-                self._config, server_callbacks, alert_callbacks, self._on_meetings_changed
+                self._config,
+                server_callbacks,
+                alert_callbacks,
+                self._on_meetings_changed,
+                api_callbacks,
             )
             self._settings_window.connect("destroy", self._on_settings_closed)
             self._sync_window_statuses(self._settings_window)
+            self._settings_window.set_api_sessions(self._api_rows)
+            self._settings_window.set_api_status(self._api_status)
             for servidor_id in self._connections:
                 self._refresh_known_rooms(servidor_id)
         if pagina is not None:
@@ -469,6 +781,15 @@ class Application:
         config_module.save_config(config)
         self._refresh_tray_rules()
         self._refresh_quiet_state()
+        with self._api_lock:
+            self._api_snapshot = copy.deepcopy(config["api_local"])
+        activa = config["api_local"]["activa"]
+        if activa != self._api_enabled:
+            self._api_enabled = activa
+            if activa:
+                self._start_local_api()
+            else:
+                self._stop_local_api()
 
     # -- Ventana de chat ---------------------------------------------------------------
 
@@ -502,7 +823,359 @@ class Application:
         window.connect("destroy", lambda _w: self._chat_windows.pop(room_id, None))
         self._chat_windows[room_id] = window
 
+    # -- API local ---------------------------------------------------------------------
+
+    def _api_settings(self) -> dict:
+        """Copy of the `api_local` section for the request threads."""
+        with self._api_lock:
+            return copy.deepcopy(self._api_snapshot)
+
+    def _set_api_status(self, text: str | None) -> None:
+        self._api_status = text
+        if self._settings_window is not None:
+            self._settings_window.set_api_status(text)
+
+    def _start_local_api(self) -> None:
+        if self._api_server is not None:
+            return
+        path = socket_path(os.environ.get("XDG_RUNTIME_DIR"))
+        if path is None:
+            log.warning("Local API not started: XDG_RUNTIME_DIR is unset")
+            self._set_api_status(API_STATUS_NO_RUNTIME_DIR)
+            return
+        try:
+            prepared = prepare_socket_path(path)
+        except OSError as exc:
+            log.warning("Local API not started: socket path not usable (%s)", type(exc).__name__)
+            self._set_api_status(API_STATUS_SOCKET_ERROR.format(exc))
+            return
+        if prepared == PREPARE_IN_USE:
+            log.warning("Local API not started: another instance owns the socket")
+            self._set_api_status(API_STATUS_IN_USE)
+            return
+
+        sessions = SessionStore()
+        generation = self._api_generation
+
+        routes = LocalApiRoutes(
+            sessions,
+            LoginGuard(),
+            PostRateLimiter(),
+            self._api_settings,
+            ConnectionRoomService(self._connections.get),
+            lambda request: self._request_approval(request, generation),
+            path,
+            confirm_clean=lambda request: self._confirm_clean(request, generation),
+            capabilities_for=self._capabilities_for,
+        )
+        server = LocalApiServer(path, lambda request: self._handle_api_request(routes, request))
+        try:
+            server.start()
+        except OSError as exc:
+            log.warning("Local API not started: could not bind the socket (%s)", type(exc).__name__)
+            self._set_api_status(API_STATUS_SOCKET_ERROR.format(exc))
+            return
+        self._api_server = server
+        self._api_sessions = sessions
+        self._set_api_status(None)
+        self._refresh_api_sessions()
+
+    def _stop_local_api(self) -> None:
+        """Stops the server, drops every session, denies a pending approval and cancels a
+        pending clean."""
+        self._api_generation += 1
+        self._deny_pending_approval()
+        self._cancel_pending_clean()
+        dialog, self._new_session_dialog = self._new_session_dialog, None
+        if dialog is not None:
+            dialog.destroy()
+        server, self._api_server = self._api_server, None
+        sessions, self._api_sessions = self._api_sessions, None
+        if server is not None:
+            server.stop()
+        if sessions is not None:
+            sessions.revoke_all()
+        self._set_api_status(None)
+        self._refresh_api_sessions()
+
+    def _handle_api_request(self, routes: LocalApiRoutes, request: ApiRequest) -> ApiResponse:
+        """Request thread: routes the request and, after a login or logout, schedules the
+        session lists refresh on the main thread."""
+        response = routes.handle(request)
+        if changes_sessions(request):
+            GLib.idle_add(self._refresh_api_sessions_idle)
+        return response
+
+    def _refresh_api_sessions_idle(self) -> bool:
+        self._refresh_api_sessions()
+        return GLib.SOURCE_REMOVE
+
+    def _refresh_api_sessions(self) -> None:
+        """Pushes the active sessions to the tray submenu and the settings tab."""
+        sessions = self._api_sessions.active() if self._api_sessions is not None else []
+        # Never-expiring sessions go last.
+        sessions.sort(key=lambda session: (session.expires_at is None, session.expires_at or utc_now()))
+        now = utc_now()
+        exposures_by_id = {e["id"]: e for e in self._config["api_local"]["salas"]}
+        home = os.path.expanduser("~")
+        rows = [
+            (
+                session.session_id,
+                describe_session(session, exposures_by_id, home, now),
+                session.expires_at is not None,
+            )
+            for session in sessions
+        ]
+        tray_rows = [
+            (
+                session.session_id,
+                describe_session_short(session.client_name, session.expires_at, now),
+                session.expires_at is not None,
+            )
+            for session in sessions
+        ]
+        self._tray.set_api_sessions(
+            tray_rows,
+            self._revoke_api_session,
+            self._revoke_all_api_sessions,
+            self._copy_session_token,
+            self._renew_api_session,
+            self._open_new_session_dialog,
+            visible=self._api_server is not None,
+        )
+        if rows == self._api_rows:
+            return
+        self._api_rows = rows
+        if self._settings_window is not None:
+            self._settings_window.set_api_sessions(rows)
+
+    def _create_manual_session(
+        self, client_name: str, grants: dict[str, Grant], options: SessionOptions
+    ) -> str:
+        """Main thread: creates a session by hand and returns its token. Raises
+        RuntimeError (never with the token) when the API is not running."""
+        sessions = self._api_sessions
+        if sessions is None:
+            raise RuntimeError(API_STATUS_NOT_RUNNING)
+        session, token = sessions.create(
+            client_name, [], MANUAL_PROGRAM, None, 0, grants, options
+        )
+        log.info("Local API session %s created by the owner", session.session_id)
+        self._refresh_api_sessions()
+        return token
+
+    def _create_callback_for(
+        self, generation: int
+    ) -> Callable[[str, dict[str, Grant], SessionOptions], str]:
+        """`on_create` of a dialog opened in API run `generation`: refuses once the API was
+        stopped (even if started again), so it never creates in a newer store."""
+
+        def create(client_name: str, grants: dict[str, Grant], options: SessionOptions) -> str:
+            if generation != self._api_generation:
+                raise RuntimeError(API_STATUS_NOT_RUNNING)
+            return self._create_manual_session(client_name, grants, options)
+
+        return create
+
+    def _copy_session_token(self, session_id: str) -> None:
+        """Main thread: puts a session's token on the clipboard (emptied again after the
+        configured `portapapeles_segundos`, see copy_secret_to_clipboard). Does nothing for a session that is gone or
+        expired."""
+        sessions = self._api_sessions
+        token = sessions.token_for(session_id) if sessions is not None else None
+        if token is None:
+            return
+        clear_after_seconds = self._config["api_local"]["portapapeles_segundos"]
+        copy_secret_to_clipboard(token, clear_after_seconds, _get_clipboard())
+        log.info("Token of local API session %s copied to the clipboard", session_id)
+
+    def _open_new_session_dialog(self) -> None:
+        """Main thread (tab button or tray item). Without a running API nothing is created:
+        the reason goes to the tab status and to a desktop notification."""
+        if self._api_sessions is None or self._api_server is None:
+            reason = self._api_status or API_STATUS_NOT_RUNNING
+            self._set_api_status(reason)
+            notify_error("No se puede crear la sesión", reason)
+            return
+        if self._new_session_dialog is not None:
+            self._new_session_dialog.present()
+            return
+        api = self._api_settings()
+        exposures = [
+            e for e in api["salas"] if available_permissions(e, self._capabilities_for(e))
+        ]
+        if not exposures:
+            notify_error("No se puede crear la sesión", "No hay salas expuestas en la API local.")
+            return
+        dialog = NewSessionDialog(
+            self._settings_window,
+            exposures,
+            config_module.all_templates(api),
+            api.get("plantilla_defecto"),
+            api.get("ttl_horas"),
+            api.get("max_mensajes_lectura"),
+            api["portapapeles_segundos"],
+            self._create_callback_for(self._api_generation),
+            self._capabilities_for,
+        )
+        dialog.connect("destroy", self._on_new_session_dialog_closed)
+        self._new_session_dialog = dialog
+
+    def _on_new_session_dialog_closed(self, _widget) -> None:
+        self._new_session_dialog = None
+
+    def _revoke_api_session(self, session_id: str) -> None:
+        if self._api_sessions is not None and self._api_sessions.revoke(session_id):
+            log.info("Local API session %s revoked by the owner", session_id)
+        self._refresh_api_sessions()
+
+    def _renew_api_session(self, session_id: str) -> None:
+        """Main thread (tab button or tray item): restarts the session's clock. Does
+        nothing for a session that is gone, expired or never expires."""
+        if self._api_sessions is not None and self._api_sessions.renew(session_id):
+            log.info("Local API session %s renewed by the owner", session_id)
+        self._refresh_api_sessions()
+
+    def _revoke_all_api_sessions(self) -> None:
+        """Main thread (tray): revokes every session after the owner confirms it."""
+        sessions = self._api_sessions
+        count = len(sessions.active()) if sessions is not None else 0
+        if count and self._confirm_revoke_all(count):
+            sessions.revoke_all()
+            log.info("Local API sessions revoked by the owner")
+        self._refresh_api_sessions()
+
+    def _confirm_revoke_all(self, count: int) -> bool:
+        dialog = Gtk.MessageDialog(
+            modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            text=f"¿Revocar las {count} sesiones de la API?" if count > 1 else "¿Revocar la sesión de la API?",
+        )
+        dialog.format_secondary_text("Los programas que las usan perderán el acceso.")
+        dialog.add_button("Cancelar", Gtk.ResponseType.CANCEL)
+        revoke_button = dialog.add_button("Revocar todas", Gtk.ResponseType.OK)
+        revoke_button.get_style_context().add_class("destructive-action")
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        response = dialog.run()
+        dialog.destroy()
+        return response == Gtk.ResponseType.OK
+
+    def _request_approval(
+        self, request: ApprovalRequest, generation: int
+    ) -> tuple[str, dict[str, Grant], SessionOptions | None]:
+        """`ApprovalFn` of the routes. Runs on a request thread: shows the dialog on the
+        main thread and waits for its decision, at most APPROVAL_WAIT_S. Only a decision
+        taken in the dialog carries options; a timeout or abandon returns none."""
+        pending = PendingApproval(request, generation, self._api_settings())
+        GLib.idle_add(self._open_approval_dialog, pending)
+        if pending.decided.wait(APPROVAL_WAIT_S) or not pending.abandon():
+            return pending.result
+        log.warning("Local API approval got no answer in %d s; closing the dialog", APPROVAL_WAIT_S)
+        GLib.idle_add(self._close_abandoned_approval, pending)
+        return DECISION_TIMEOUT, {}, None
+
+    def _open_approval_dialog(self, pending: PendingApproval) -> bool:
+        """Main thread (idle callback)."""
+        if pending.abandoned:
+            return GLib.SOURCE_REMOVE
+        if pending.generation != self._api_generation:
+            log.info("Local API approval refused: the API was stopped before it was shown")
+            pending.resolve(DECISION_DENIED, {}, None)
+            return GLib.SOURCE_REMOVE
+
+        def on_done(
+            decision: str, grants: dict[str, Grant], options: SessionOptions | None = None
+        ) -> None:
+            pending.dialog_done = True
+            if self._pending_approval is pending:
+                self._pending_approval = None
+            pending.resolve(decision, grants, options)
+
+        try:
+            api = pending.api_settings
+            pending.dialog = ApprovalDialog(
+                pending.request,
+                config_module.all_templates(api),
+                api.get("plantilla_defecto"),
+                api.get("ttl_horas"),
+                api.get("max_mensajes_lectura"),
+                on_done,
+                capabilities_for=self._capabilities_for,
+            )
+        except Exception:  # noqa: BLE001 - idle callback: nobody else would see it
+            log.exception("Local API approval dialog could not be opened; denying the login")
+            pending.resolve(DECISION_DENIED, {}, None)
+            return GLib.SOURCE_REMOVE
+        self._pending_approval = pending
+        return GLib.SOURCE_REMOVE
+
+    def _close_abandoned_approval(self, pending: PendingApproval) -> bool:
+        # `abandoned` is set, so the decision this produces is ignored.
+        if pending.dialog is not None and not pending.dialog_done:
+            pending.dialog.response(Gtk.ResponseType.CANCEL)
+        return GLib.SOURCE_REMOVE
+
+    def _deny_pending_approval(self) -> None:
+        pending, self._pending_approval = self._pending_approval, None
+        if pending is not None and pending.dialog is not None and not pending.dialog_done:
+            pending.dialog.response(Gtk.ResponseType.CANCEL)
+
+    def _confirm_clean(self, request: CleanRequest, generation: int) -> str:
+        """`CleanConfirmFn` of the routes. Runs on a request thread: shows the popup on the
+        main thread and waits for its decision, at most CLEAN_WAIT_S. Only "CONFIRMED"
+        lets the routes delete anything."""
+        pending = PendingClean(request, generation)
+        GLib.idle_add(self._open_clean_dialog, pending)
+        if pending.decided.wait(CLEAN_WAIT_S) or not pending.abandon():
+            return pending.result
+        log.warning("Local API clean got no answer in %d s; closing the popup", CLEAN_WAIT_S)
+        GLib.idle_add(self._close_abandoned_clean, pending)
+        return CLEAN_TIMEOUT
+
+    def _open_clean_dialog(self, pending: PendingClean) -> bool:
+        """Main thread (idle callback)."""
+        if pending.abandoned:
+            return GLib.SOURCE_REMOVE
+        if pending.generation != self._api_generation:
+            log.info("Local API clean refused: the API was stopped before it was shown")
+            pending.resolve(CLEAN_DENIED)
+            return GLib.SOURCE_REMOVE
+
+        def on_done(decision: str) -> None:
+            pending.dialog_done = True
+            if self._pending_clean is pending:
+                self._pending_clean = None
+            pending.resolve(decision)
+
+        try:
+            pending.dialog = CleanConfirmDialog(pending.request, on_done)
+        except Exception:  # noqa: BLE001 - idle callback: nobody else would see it
+            log.exception("Local API clean dialog could not be opened; refusing the clean")
+            pending.resolve(CLEAN_DENIED)
+            return GLib.SOURCE_REMOVE
+        self._pending_clean = pending
+        return GLib.SOURCE_REMOVE
+
+    def _close_abandoned_clean(self, pending: PendingClean) -> bool:
+        # `abandoned` is set, so nothing the popup could still decide would count.
+        if self._pending_clean is pending:
+            self._pending_clean = None
+        if pending.dialog is not None and not pending.dialog_done:
+            pending.dialog.close_without_result()
+        return GLib.SOURCE_REMOVE
+
+    def _cancel_pending_clean(self) -> None:
+        """API switched off: closes the popup and wakes the waiting request with
+        "TIMEOUT" (the owner gave no answer), so nothing is deleted."""
+        pending, self._pending_clean = self._pending_clean, None
+        if pending is None:
+            return
+        pending.resolve(CLEAN_TIMEOUT)
+        if pending.dialog is not None and not pending.dialog_done:
+            pending.dialog.close_without_result()
+
     def shutdown(self) -> None:
+        self._stop_local_api()
         for connection in self._connections.values():
             connection["poller"].stop()
         self._meeting_scheduler.stop()
