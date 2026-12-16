@@ -1,3 +1,24 @@
+mk96-app-debian-rocket-tool (26-12-2) unstable; urgency=medium
+
+  * Pedir salas: una sesión puede listar tus salas y mensajes directos que aún
+    no puede usar y pedir permisos en ellas. Se aprueban en una ventana como
+    temporales (de 1 h a fin de sesión, solo en memoria) o permanentes (se
+    añaden a la configuración tras una segunda confirmación).
+  * Sesiones: pueden empezar sin salas, pausarse y gestionarse en una ventana
+    "Gestionar" (prefijo, duración, lectura máxima, renovar, salas y permisos
+    temporales).
+  * Salas expuestas: se pueden habilitar o deshabilitar sin perder sus
+    permisos. Las listas de salas y sesiones tienen buscador.
+  * Mensajes: leer solo lo nuevo desde una fecha (since), responder en un
+    hilo (threadId) y reintentar sin duplicar (Idempotency-Key).
+  * Skill de IA para Claude Code y Codex incluida en el paquete. Se instala
+    desde Herramientas, con ✅ si está al día y ⚠️ si está desactualizada; se
+    comprueba al arrancar y una vez al día.
+  * Botones de acción uniformes (rojo con papelera para quitar, azul con lápiz
+    para editar) y botón "Conectar" con el estado de la API.
+
+ -- Andrés <132230860+Markes96@users.noreply.github.com>  Wed, 16 Dec 2026 11:35:41 +0100
+
 mk96-app-debian-rocket-tool (26-12-1) unstable; urgency=medium
 
   * Nueva API local: un servidor HTTP privado en un socket Unix (solo tu
