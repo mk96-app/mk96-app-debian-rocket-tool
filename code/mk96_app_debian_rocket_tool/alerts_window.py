@@ -12,6 +12,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import GLib, Gtk, Pango
 
+from mk96_app_debian_rocket_tool.action_buttons import delete_button, edit_button
 from mk96_app_debian_rocket_tool import sound_manager
 from mk96_app_debian_rocket_tool.alert_dialog import AlertDialog
 from mk96_app_debian_rocket_tool.config import normalize_rule
@@ -163,18 +164,20 @@ class AlertsWindow(Gtk.Box):
         schedule_check.set_active(quiet["horario_activo"])
         box.pack_start(schedule_check, False, False, 0)
 
-        time_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        # Desde and Hasta on their own rows: the theme's spin buttons are wide, and four in
+        # one row made the tab (and so the fixed window) wider.
+        time_box = Gtk.Grid(column_spacing=6, row_spacing=6)
         spins = {}
-        for key, etiqueta in (("desde", "Desde"), ("hasta", "Hasta")):
+        for row, (key, etiqueta) in enumerate((("desde", "Desde"), ("hasta", "Hasta"))):
             hours_text, minutes_text = quiet[key].split(":")
-            time_box.pack_start(Gtk.Label(label=etiqueta, xalign=0), False, False, 0)
+            time_box.attach(Gtk.Label(label=etiqueta, xalign=0), 0, row, 1, 1)
             hours_spin = Gtk.SpinButton.new_with_range(0, 23, 1)
             hours_spin.set_value(int(hours_text))
             minutes_spin = Gtk.SpinButton.new_with_range(0, 59, 1)
             minutes_spin.set_value(int(minutes_text))
-            time_box.pack_start(hours_spin, False, False, 0)
-            time_box.pack_start(Gtk.Label(label=":"), False, False, 0)
-            time_box.pack_start(minutes_spin, False, False, 0)
+            time_box.attach(hours_spin, 1, row, 1, 1)
+            time_box.attach(Gtk.Label(label=":"), 2, row, 1, 1)
+            time_box.attach(minutes_spin, 3, row, 1, 1)
             spins[key] = (hours_spin, minutes_spin)
         box.pack_start(time_box, False, False, 0)
 
@@ -267,14 +270,13 @@ class AlertsWindow(Gtk.Box):
         )
         content.pack_start(preview_button, False, False, 0)
 
-        edit_button = Gtk.Button(label="Editar")
-        edit_button.connect(
+        edit_rule_button = edit_button("Editar")
+        edit_rule_button.connect(
             "clicked", lambda _b: self._open_alert_dialog(servidor_id, rule)
         )
-        content.pack_start(edit_button, False, False, 0)
+        content.pack_start(edit_rule_button, False, False, 0)
 
-        remove_button = Gtk.Button(label="Quitar")
-        remove_button.get_style_context().add_class("destructive-action")
+        remove_button = delete_button("Eliminar")
         remove_button.connect(
             "clicked", lambda _b, rule_id=rule["id"]: self._remove_rule(servidor_id, rule_id)
         )

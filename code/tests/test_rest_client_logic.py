@@ -476,3 +476,36 @@ def test_get_public_settings_queries_ids_and_filters(monkeypatch):
     method, path, params, _ = calls[0]
     assert (method, path) == ("GET", "settings.public")
     assert params == {"_id": "Message_AllowEditing,Message_AllowDeleting"}
+
+
+def test_history_before_with_oldest_sends_both_bounds():
+    client = _RecordingRestClient()
+    client.history_before("room1", "c", 50, "2026-11-30T12:00:00.000Z", "2026-11-30T09:00:00.000Z")
+    query = parse_qs(urlparse(client.requested_urls[0]).query)
+    assert query["latest"] == ["2026-11-30T12:00:00.000Z"]
+    assert query["oldest"] == ["2026-11-30T09:00:00.000Z"]
+
+
+class _PostingRestClient(RestClient):
+    """Records the JSON body of each request and answers like chat.postMessage."""
+
+    def __init__(self):
+        super().__init__("https://chat.example.com", "uid1", "tok1")
+        self.bodies = []
+
+    def _request(self, method, path, params=None, body=None):
+        self.bodies.append((path, body))
+        return {"message": {"_id": "m1", "ts": "2026-11-30T12:00:00.000Z"}}
+
+
+def test_send_message_in_thread_sends_tmid():
+    client = _PostingRestClient()
+    client.send_message("room1", "hola", "t-42")
+    expected_body = {"roomId": "room1", "text": "hola", "tmid": "t-42"}
+    assert client.bodies == [("chat.postMessage", expected_body)]
+
+
+def test_send_message_without_thread_omits_tmid():
+    client = _PostingRestClient()
+    client.send_message("room1", "hola")
+    assert client.bodies == [("chat.postMessage", {"roomId": "room1", "text": "hola"})]

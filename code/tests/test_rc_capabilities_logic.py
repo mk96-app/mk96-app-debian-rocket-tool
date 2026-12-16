@@ -8,6 +8,7 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     PERMISSION_READ,
 )
 from mk96_app_debian_rocket_tool.rc_capabilities import (
+    RoomListing,
     ServerAccess,
     ServerSnapshot,
     exposure_capabilities,
@@ -15,6 +16,7 @@ from mk96_app_debian_rocket_tool.rc_capabilities import (
     fetch_server_snapshot,
     room_access_from_subscriptions,
     room_capabilities,
+    room_listings_from_subscriptions,
 )
 
 
@@ -145,3 +147,66 @@ def test_fetch_server_snapshot_reads_access_and_subscriptions():
     snapshot = fetch_server_snapshot(WithSubscriptions())
     assert snapshot.access == fetch_server_access(FakeClient())
     assert snapshot.rooms == {"a": (frozenset({"owner"}), True)}
+
+
+def test_room_listings_from_subscriptions_dm_uses_username_and_fname():
+    subs = [{"rid": "d1", "t": "d", "name": "ana.garcia", "fname": "Ana García"}]
+    assert room_listings_from_subscriptions(subs) == (
+        RoomListing("d1", "ana.garcia", "Ana García", "d"),
+    )
+
+
+def test_room_listings_without_fname_has_no_display_name():
+    subs = [{"rid": "g1", "t": "c", "name": "general"}]
+    assert room_listings_from_subscriptions(subs) == (RoomListing("g1", "general", None, "c"),)
+
+
+def test_room_listings_skip_entries_without_rid_or_name():
+    subs = [
+        {"t": "c", "name": "no-rid"},
+        {"rid": "x", "t": "c"},
+        {"rid": "ok", "t": "p", "name": "ok"},
+    ]
+    assert room_listings_from_subscriptions(subs) == (RoomListing("ok", "ok", None, "p"),)
+
+
+def test_room_listings_sorted_case_insensitively():
+    subs = [
+        {"rid": "1", "t": "c", "name": "beta"},
+        {"rid": "2", "t": "c", "name": "Alpha"},
+        {"rid": "3", "t": "c", "name": "alpine"},
+    ]
+    names = [r.name for r in room_listings_from_subscriptions(subs)]
+    assert names == ["Alpha", "alpine", "beta"]
+
+
+def test_fetch_server_snapshot_fills_listings_with_one_subscriptions_call():
+    calls = []
+
+    class Counting(FakeClient):
+        def list_subscriptions(self):
+            calls.append(1)
+            return [
+                {"rid": "a", "t": "c", "name": "general", "fname": "General", "roles": ["owner"]}
+            ]
+
+    snapshot = fetch_server_snapshot(Counting())
+    assert len(calls) == 1
+    assert snapshot.listings == (RoomListing("a", "general", "General", "c"),)
+    assert snapshot.rooms == {"a": (frozenset({"owner"}), False)}
+
+
+def test_room_listings_keep_only_channels_groups_and_dms():
+    subs = [
+        {"rid": "c1", "t": "c", "name": "chan"},
+        {"rid": "p1", "t": "p", "name": "group"},
+        {"rid": "d1", "t": "d", "name": "dm"},
+        {"rid": "l1", "t": "l", "name": "livechat"},
+        {"rid": "v1", "t": "v", "name": "voip"},
+        {"rid": "x1", "name": "no-type"},
+    ]
+    assert [listing.room_id for listing in room_listings_from_subscriptions(subs)] == [
+        "c1",
+        "d1",
+        "p1",
+    ]

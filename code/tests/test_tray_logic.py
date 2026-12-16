@@ -180,3 +180,41 @@ def test_build_api_menu_rows_visible(rows, expected):
         REVOKE_ALL_LABEL,
         CONFIGURE_API_LABEL,
     ]
+
+
+def _tools_submenu_items(tray):
+    for item in tray._menu.get_children():
+        if getattr(item, "get_label", lambda: None)() == "Herramientas":
+            return item.get_submenu().get_children()
+    raise AssertionError("Herramientas not found")
+
+
+@pytest.fixture
+def tray():
+    from gi.repository import Gdk
+    from mk96_app_debian_rocket_tool.tray import Tray
+
+    if Gdk.Display.get_default() is None:
+        pytest.skip("needs a display (run under xvfb-run)")
+    noop = lambda *args: None  # noqa: E731
+    return Tray(noop, noop, noop, noop, noop, noop, noop)
+
+
+def test_skill_item_is_last_in_herramientas_with_label_and_sensitivity(tray):
+    clicks = []
+    tray.set_skill_item("Actualizar skill de IA", True, lambda: clicks.append(1))
+    items = _tools_submenu_items(tray)
+    assert items[-2].get_label() == "Carpeta de sonidos"
+    assert items[-1].get_label() == "Actualizar skill de IA"
+    assert items[-1].get_sensitive()
+    items[-1].activate()
+    assert clicks == [1]
+    tray.set_skill_item("Skill de IA al día", False, lambda: None)
+    last = _tools_submenu_items(tray)[-1]
+    assert last.get_label() == "Skill de IA al día"
+    assert not last.get_sensitive()
+
+
+def test_no_skill_item_until_set(tray):
+    labels = [i.get_label() for i in _tools_submenu_items(tray)]
+    assert "Carpeta de sonidos" in labels and not any("skill" in str(x) for x in labels)

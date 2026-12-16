@@ -253,7 +253,7 @@ def open_sound_picker(parent: Gtk.Window, current_sonido_id: str | None, on_prev
 
     def on_add_clicked(_button):
         file_dialog = Gtk.FileChooserDialog(
-            title="Elegir sonido personalizado",
+            title="Sonido personalizado",
             parent=dialog,
             action=Gtk.FileChooserAction.OPEN,
         )
@@ -289,12 +289,14 @@ def open_sound_picker(parent: Gtk.Window, current_sonido_id: str | None, on_prev
 
 def open_room_picker(parent: Gtk.Window, known_rooms: list) -> dict | None:
     """Árbol plegable de todas las salas conocidas, agrupadas por tipo, con un
-    buscador que filtra en vivo. No hace ninguna petición nueva."""
-    dialog = Gtk.Dialog(title="Elegir sala o persona", transient_for=parent, modal=True)
+    buscador que filtra en vivo. No hace ninguna petición nueva. "Seleccionar" solo se
+    activa con una sala elegida (no con una categoría)."""
+    dialog = Gtk.Dialog(title="Seleccionar", transient_for=parent, modal=True)
     dialog.add_buttons(
         Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Seleccionar", Gtk.ResponseType.OK
     )
     dialog.set_default_size(420, 480)
+    dialog.set_response_sensitive(Gtk.ResponseType.OK, False)
 
     search_entry = Gtk.SearchEntry()
     search_entry.set_placeholder_text("Buscar sala o persona...")
@@ -315,12 +317,8 @@ def open_room_picker(parent: Gtk.Window, known_rooms: list) -> dict | None:
         label = ROOM_GROUP_LABELS[tipo]
         category_iter = store.append(None, [f"<b>{label}</b>", None, label.lower()])
         for room in sorted(rooms, key=lambda r: r["nombre"].lower()):
-            texto = (
-                f'{GLib.markup_escape_text(room["nombre"])}  '
-                f'<small><span foreground="#888888">({room["room_id"]})</span></small>'
-            )
-            busqueda = f'{room["nombre"]} {room["room_id"]}'.lower()
-            store.append(category_iter, [texto, room["room_id"], busqueda])
+            texto = GLib.markup_escape_text(room["nombre"])
+            store.append(category_iter, [texto, room["room_id"], room["nombre"].lower()])
 
     def visible_func(model, tree_iter, _data):
         query = search_entry.get_text().strip().lower()
@@ -341,6 +339,10 @@ def open_room_picker(parent: Gtk.Window, known_rooms: list) -> dict | None:
     treeview = Gtk.TreeView(model=filtered)
     treeview.set_headers_visible(False)
     treeview.append_column(Gtk.TreeViewColumn("", Gtk.CellRendererText(), markup=0))
+    # Typing on the list goes to the search box above instead of GTK's own pop-up search
+    # (a small box at the bottom right that did not filter anything).
+    treeview.set_enable_search(False)
+    treeview.connect("key-press-event", lambda _tv, event: search_entry.handle_event(event))
 
     def on_search_changed(_entry):
         filtered.refilter()
@@ -361,6 +363,14 @@ def open_room_picker(parent: Gtk.Window, known_rooms: list) -> dict | None:
         if tree_iter is None:
             return None
         return model[tree_iter][1]
+
+    # Filtering can hide (and unselect) the chosen room, so this also follows the search.
+    treeview.get_selection().connect(
+        "changed",
+        lambda _selection: dialog.set_response_sensitive(
+            Gtk.ResponseType.OK, get_selected_room_id() is not None
+        ),
+    )
 
     treeview.connect(
         "row-activated",

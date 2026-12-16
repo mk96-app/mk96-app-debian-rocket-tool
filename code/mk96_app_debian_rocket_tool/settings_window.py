@@ -13,10 +13,10 @@ from mk96_app_debian_rocket_tool.meetings_window import MeetingsWindow
 from mk96_app_debian_rocket_tool.servers_window import ServersWindow
 
 
-# Tamaño de la ventana al mostrar cada pestaña (se aplica al cambiar de pestaña).
+# Tamaño fijo de la ventana al mostrar cada pestaña (se aplica al cambiar de pestaña).
 # Reuniones pide el del calendario, que se ajusta a la pantalla.
-SERVERS_SIZE = (660, 560)
-ALERTS_SIZE = (660, 780)
+SERVERS_SIZE = (600, 560)
+ALERTS_SIZE = (600, 780)
 LOCAL_API_SIZE = ALERTS_SIZE  # session defaults moved to their own window, so it fits
 
 
@@ -63,6 +63,8 @@ class SettingsWindow(Gtk.Window):
 
         self.show_all()
         self._notebook.set_current_page(0)
+        self.set_resizable(False)
+        self._apply_page_size(0)  # switch-page does not fire for the page already shown
 
     def show_page(self, nombre: str) -> None:
         """nombre: "servidores", "alertas", "reuniones" o "api_local"."""
@@ -81,14 +83,21 @@ class SettingsWindow(Gtk.Window):
         self.alerts.set_known_rooms(servidor_id, rooms)
         self.local_api.set_known_rooms(servidor_id, rooms)
 
-    def set_api_sessions(self, rows: list[tuple[str, tuple[str, str], bool, bool]]) -> None:
+    def set_api_sessions(self, rows: list[tuple[str, tuple[str, str], bool]]) -> None:
         self.local_api.set_sessions(rows)
 
-    def set_api_status(self, text: str | None) -> None:
-        self.local_api.set_status(text)
+    def set_api_status(self, error: str | None, running: bool) -> None:
+        self.local_api.set_status(error, running)
 
     def refresh_api_capabilities(self) -> None:
         self.local_api.refresh_capabilities()
 
     def _on_switch_page(self, _notebook, _page, page_num: int) -> None:
+        self._apply_page_size(page_num)
+
+    def _apply_page_size(self, page_num: int) -> None:
+        # A fixed window takes its content's size request. The request goes on the content,
+        # not the window: on Wayland the window's own request also counts its shadow.
+        self.get_child().set_size_request(*self._sizes[page_num])
+        # On Wayland a fixed window grows by itself but only shrinks when asked to.
         self.resize(*self._sizes[page_num])

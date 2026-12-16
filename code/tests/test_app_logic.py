@@ -6,19 +6,24 @@ from mk96_app_debian_rocket_tool.app import (
     ConnectionRoomService,
     PendingApproval,
     PendingClean,
+    PendingRoomRequest,
+    apply_permanent,
     changes_sessions,
 )
-from mk96_app_debian_rocket_tool.config import BUILTIN_TEMPLATES
+from mk96_app_debian_rocket_tool.config import BUILTIN_TEMPLATES, default_config
 from mk96_app_debian_rocket_tool.local_api_routes import (
     ApiRequest,
     ApprovalRequest,
+    AvailableRoom,
     CleanRequest,
     HistoryPage,
+    RoomDecision,
+    RoomRequest,
     RoomUnavailable,
     SessionRequestOptions,
 )
 from mk96_app_debian_rocket_tool.local_api_sessions import Grant, SessionOptions
-from mk96_app_debian_rocket_tool.rc_capabilities import ServerAccess, ServerSnapshot
+from mk96_app_debian_rocket_tool.rc_capabilities import RoomListing, ServerAccess, ServerSnapshot
 from mk96_app_debian_rocket_tool.rest_client import AuthError, RestApiError
 
 EXPOSURE = {
@@ -38,14 +43,14 @@ class FakeClient:
         self.error = error
         self.calls = []
 
-    def history_before(self, room_id, tipo, count, latest):
-        self.calls.append(("history", room_id, tipo, count, latest))
+    def history_before(self, room_id, tipo, count, latest, oldest=None):
+        self.calls.append(("history", room_id, tipo, count, latest, oldest))
         if self.error is not None:
             raise self.error
         return self.raw
 
-    def send_message(self, room_id, text):
-        self.calls.append(("send", room_id, text))
+    def send_message(self, room_id, text, thread_id=None):
+        self.calls.append(("send", room_id, text, thread_id))
         if self.error is not None:
             raise self.error
         return {"id": "m1", "ts": "2026-11-30T10:00:00Z"}
@@ -83,7 +88,7 @@ def test_room_service_history_full_page_returns_oldest_raw_ts_as_cursor():
     raw = [_raw("a", "t3"), _raw("b", "t2"), _raw("c", "t1", system=True)]
     client = FakeClient(raw=raw)
     page = _service(client).history(EXPOSURE, 3, "t9")
-    assert client.calls == [("history", "rc-room", "p", 3, "t9")]
+    assert client.calls == [("history", "rc-room", "p", 3, "t9", None)]
     assert isinstance(page, HistoryPage)
     assert [item["id"] for item in page.items] == ["a", "b"]
     assert page.next_latest == "t1"
@@ -103,8 +108,20 @@ def test_room_service_history_empty_page_has_no_cursor():
 def test_room_service_post_sends_text_unchanged_to_rocket_room():
     client = FakeClient()
     result = _service(client).post(EXPOSURE, "🤖 [cli] hola")
-    assert client.calls == [("send", "rc-room", "🤖 [cli] hola")]
+    assert client.calls == [("send", "rc-room", "🤖 [cli] hola", None)]
     assert result == {"id": "m1", "ts": "2026-11-30T10:00:00Z"}
+
+
+def test_room_service_history_forwards_oldest():
+    client = FakeClient(raw=[])
+    _service(client).history(EXPOSURE, 5, None, "2026-11-30T09:00:00.000Z")
+    assert client.calls == [("history", "rc-room", "p", 5, None, "2026-11-30T09:00:00.000Z")]
+
+
+def test_room_service_post_forwards_thread_id():
+    client = FakeClient()
+    _service(client).post(EXPOSURE, "hola", "t-42")
+    assert client.calls == [("send", "rc-room", "hola", "t-42")]
 
 
 _ROOM_CALLS = (
@@ -229,6 +246,7 @@ def _app(generation=1):
     application = Application.__new__(Application)  # no GTK: only the approval state
     application._api_generation = generation
     application._pending_approval = None
+    application._pending_room_request = None
     application._pending_clean = None
     return application
 
@@ -528,7 +546,7 @@ def test_create_manual_session_returns_token_and_lists_it():
     token = application._create_manual_session("tool", REAL_GRANTS, OPTIONS)
     assert token
     (session,) = application._api_sessions.active()
-    assert session.program == MANUAL_PROGRAM
+    assert session.program == MANUAL_PROGRAM == "Manual"
     assert session.client_name == "tool"
     assert application._api_sessions.token_for(session.session_id) == token
     assert application._refreshed == 1
@@ -753,3 +771,290 @@ def test_revoke_all_without_sessions_asks_nothing():
     application = _app_with_store()
     application._confirm_revoke_all = lambda count: pytest.fail("must not ask")
     application._revoke_all_api_sessions()
+
+
+# -- room requests (request thread and main-thread side, without GTK) ---------------------
+
+ROOM_REQUEST = RoomRequest(
+    client_name="cli",
+    program="curl",
+    cwd="/home/u/p",
+    pid=42,
+    session_expires_at=None,
+    servidor_id="srv-1",
+    room_id="rc-new",
+    room_name="ops",
+    display_name=None,
+    room_type="c",
+    configured=False,
+    permissions=frozenset({"READ", "POST"}),
+    missing_in_config=frozenset({"READ", "POST"}),
+    allow_permanent=True,
+    reason="send the link",
+)
+
+
+def _config_with_server():
+    config = default_config()
+    config["servidores"] = [{"id": "srv-1", "nombre": "Trabajo", "activo": True}]
+    return config
+
+
+def test_apply_permanent_adds_exposure_with_only_requested_flags():
+    config = default_config()
+    exposure_id = apply_permanent(config, ROOM_REQUEST, frozenset({"POST"}))
+    [exposure] = config["api_local"]["salas"]
+    assert exposure["id"] == exposure_id
+    assert (exposure["servidor_id"], exposure["room_id"]) == ("srv-1", "rc-new")
+    assert (exposure["room_type"], exposure["nombre"]) == ("c", "ops")
+    assert exposure["publicar"] is True
+    assert not any(exposure[key] for key in ("leer", "editar", "borrar", "limpiar"))
+
+
+def test_apply_permanent_reuses_existing_exposure():
+    config = default_config()
+    config["api_local"]["salas"] = [
+        {
+            "id": "exp-9",
+            "servidor_id": "srv-1",
+            "room_id": "rc-new",
+            "room_type": "c",
+            "nombre": "ops",
+            "leer": True,
+            "publicar": False,
+            "editar": False,
+            "borrar": True,
+            "limpiar": False,
+        }
+    ]
+    assert apply_permanent(config, ROOM_REQUEST, frozenset({"POST", "EDIT"})) == "exp-9"
+    [exposure] = config["api_local"]["salas"]
+    # switched on what was asked, never off what was already on
+    assert exposure["leer"] and exposure["publicar"] and exposure["editar"]
+    assert exposure["borrar"] is True and exposure["limpiar"] is False
+
+
+def _listing(room_id):
+    return RoomListing(room_id, f"name-{room_id}", None, "c")
+
+
+def test_available_rooms_skips_disconnected_servers():
+    application = Application.__new__(Application)  # no GTK
+    application._connections = {
+        "srv-1": {"connected": True},
+        "srv-2": {"connected": False},
+    }
+    application._rc_snapshots = {
+        "srv-1": ServerSnapshot(None, {}, (_listing("a"), _listing("b"))),
+        "srv-2": ServerSnapshot(None, {}, (_listing("c"),)),
+        "srv-gone": ServerSnapshot(None, {}, (_listing("d"),)),
+    }
+    assert application._available_rooms() == [
+        AvailableRoom("srv-1", _listing("a")),
+        AvailableRoom("srv-1", _listing("b")),
+    ]
+
+
+class RecordingRoomDialog:
+    def __init__(self, request, now, on_done, capabilities, *, server_name):
+        self.request = request
+        self.now = now
+        self.on_done = on_done
+        self.capabilities = capabilities
+        self.server_name = server_name
+        self.responses = []
+        RecordingRoomDialog.created.append(self)
+
+    def response(self, response_id):
+        self.responses.append(response_id)
+        self.on_done(RoomDecision("DENIED", frozenset(), "TEMPORARY", None, None))
+
+
+@pytest.fixture
+def recording_room_dialog(monkeypatch):
+    RecordingRoomDialog.created = []
+    monkeypatch.setattr(app_module, "RoomRequestDialog", RecordingRoomDialog)
+    return RecordingRoomDialog
+
+
+def _room_app(generation=1):
+    application = _app(generation)
+    application._config = _config_with_server()
+    application._rc_snapshots = {}
+    application._settings_window = None
+    return application
+
+
+def test_room_request_after_api_stop_is_denied(recording_room_dialog):
+    application = _room_app(generation=2)
+    pending = PendingRoomRequest(ROOM_REQUEST, 1)
+    application._open_room_request_dialog(pending)
+    assert recording_room_dialog.created == []
+    assert application._pending_room_request is None
+    assert pending.decided.is_set() and pending.result.decision == "DENIED"
+
+
+def test_open_room_request_dialog_passes_server_name_and_resolves(recording_room_dialog):
+    application, pending = _room_app(), PendingRoomRequest(ROOM_REQUEST, 1)
+    application._open_room_request_dialog(pending)
+    dialog = recording_room_dialog.created[0]
+    assert application._pending_room_request is pending
+    assert dialog.server_name == "Trabajo"
+    assert dialog.capabilities == {"READ", "POST"}  # no snapshot yet
+    temporary = RoomDecision("ALLOWED", frozenset({"READ"}), "TEMPORARY", None, None)
+    dialog.on_done(temporary)
+    assert pending.decided.is_set() and pending.result == temporary
+    assert application._pending_room_request is None
+
+
+def test_room_request_dialog_server_name_falls_back_to_id(recording_room_dialog):
+    application = _room_app()
+    application._config["servidores"] = []
+    application._open_room_request_dialog(PendingRoomRequest(ROOM_REQUEST, 1))
+    assert recording_room_dialog.created[0].server_name == "srv-1"
+
+
+def test_permanent_decision_writes_config_and_returns_exposure(recording_room_dialog):
+    application, pending = _room_app(), PendingRoomRequest(ROOM_REQUEST, 1)
+    saved = []
+    application._on_config_changed = lambda config: saved.append(config) or setattr(
+        application, "_config", config
+    )
+    original = application._config
+    application._open_room_request_dialog(pending)
+    recording_room_dialog.created[0].on_done(
+        RoomDecision("ALLOWED", frozenset({"POST"}), "PERMANENT", None, None)
+    )
+    [config] = saved
+    assert config is not original and original["api_local"]["salas"] == []
+    [exposure] = config["api_local"]["salas"]
+    assert exposure["publicar"] is True and exposure["leer"] is False
+    assert pending.result == RoomDecision(
+        "ALLOWED", frozenset({"POST"}), "PERMANENT", None, exposure["id"]
+    )
+
+
+def test_permanent_decision_refreshes_open_settings_window(recording_room_dialog):
+    application, pending = _room_app(), PendingRoomRequest(ROOM_REQUEST, 1)
+    synced = []
+
+    class Window:
+        def set_config(self, config):
+            synced.append(config)
+
+    application._settings_window = Window()
+    application._on_config_changed = lambda config: setattr(application, "_config", config)
+    application._open_room_request_dialog(pending)
+    recording_room_dialog.created[0].on_done(
+        RoomDecision("ALLOWED", frozenset({"POST"}), "PERMANENT", None, None)
+    )
+    assert synced == [application._config]
+
+
+def test_permanent_decision_save_error_denies_and_keeps_config(
+    recording_room_dialog, caplog
+):
+    application, pending = _room_app(), PendingRoomRequest(ROOM_REQUEST, 1)
+    original = application._config
+
+    def failing_save(config):
+        application._config = config
+        raise OSError("disk full")
+
+    application._on_config_changed = failing_save
+    application._open_room_request_dialog(pending)
+    recording_room_dialog.created[0].on_done(
+        RoomDecision("ALLOWED", frozenset({"POST"}), "PERMANENT", None, None)
+    )
+    assert pending.result.decision == "DENIED"
+    assert application._config is original
+    assert "OSError" in caplog.text and "disk full" not in caplog.text
+
+
+def test_permanent_decision_without_permissions_passes_through(recording_room_dialog):
+    application, pending = _room_app(), PendingRoomRequest(ROOM_REQUEST, 1)
+    application._on_config_changed = lambda _config: pytest.fail("config must not change")
+    application._open_room_request_dialog(pending)
+    empty = RoomDecision("ALLOWED", frozenset(), "PERMANENT", None, None)
+    recording_room_dialog.created[0].on_done(empty)
+    assert pending.result == empty
+
+
+def test_room_request_timeout_returns_timeout_and_schedules_close(monkeypatch):
+    scheduled = []
+    monkeypatch.setattr(app_module, "APPROVAL_WAIT_S", 0)
+    monkeypatch.setattr(app_module.GLib, "idle_add", lambda *args: scheduled.append(args))
+    application = _room_app()
+    decision = application._request_room(ROOM_REQUEST, 1)
+    assert decision == RoomDecision("TIMEOUT", frozenset(), "TEMPORARY", None, None)
+    callbacks = [args[0] for args in scheduled]
+    assert callbacks == [
+        application._open_room_request_dialog,
+        application._close_abandoned_room_request,
+    ]
+    pending = scheduled[1][1]
+    assert isinstance(pending, PendingRoomRequest) and pending.abandoned
+    assert pending.request is ROOM_REQUEST
+
+
+def test_room_decision_after_abandon_changes_no_config(recording_room_dialog):
+    application, pending = _room_app(), PendingRoomRequest(ROOM_REQUEST, 1)
+    application._on_config_changed = lambda _config: pytest.fail("config must not change")
+    application._open_room_request_dialog(pending)
+    assert pending.abandon() is True
+    recording_room_dialog.created[0].on_done(
+        RoomDecision("ALLOWED", frozenset({"POST"}), "PERMANENT", None, None)
+    )
+    assert not pending.decided.is_set()
+
+
+def test_stop_local_api_denies_open_room_request(recording_room_dialog):
+    application = _stoppable_app()
+    application._config = _config_with_server()
+    application._rc_snapshots = {}
+    pending = PendingRoomRequest(ROOM_REQUEST, 1)
+    application._open_room_request_dialog(pending)
+    application._stop_local_api()
+    assert len(recording_room_dialog.created[0].responses) == 1
+    assert application._pending_room_request is None
+    assert pending.decided.is_set() and pending.result.decision == "DENIED"
+
+
+def test_start_local_api_wires_room_requests_with_its_generation(monkeypatch):
+    built = {}
+
+    class FakeRoutes:
+        def __init__(self, *args, **kwargs):
+            built["kwargs"] = kwargs
+
+    class FakeServer:
+        def __init__(self, path, handler):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(app_module, "socket_path", lambda _runtime: "/run/x.sock")
+    monkeypatch.setattr(app_module, "prepare_socket_path", lambda _path: "free")
+    monkeypatch.setattr(app_module, "LocalApiRoutes", FakeRoutes)
+    monkeypatch.setattr(app_module, "LocalApiServer", FakeServer)
+    application = _stoppable_app()
+    application._api_generation = 5
+    application._connections = {}
+    application._api_settings = lambda: {}
+    calls = []
+    allowed = RoomDecision("ALLOWED", frozenset({"READ"}), "TEMPORARY", None, None)
+    application._request_room = lambda request, generation: calls.append(
+        (request, generation)
+    ) or allowed
+    application._start_local_api()
+    kwargs = built["kwargs"]
+    assert kwargs["request_room"](ROOM_REQUEST) is allowed
+    assert calls == [(ROOM_REQUEST, 5)]
+    assert kwargs["available_rooms"] == application._available_rooms
+    assert isinstance(kwargs["room_request_guard"], app_module.LoginGuard)
+
+
+def test_room_requests_refresh_the_session_lists():
+    assert changes_sessions(_request("POST", "/v1/rooms/requests")) is True
+    assert changes_sessions(_request("GET", "/v1/rooms/available")) is False

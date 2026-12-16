@@ -51,7 +51,7 @@ class AlertDialog(Gtk.Dialog):
         editing = rule is not None
         super().__init__(
             title="Editar alerta" if editing else (
-                "Nueva alerta" if tipo == "sala" else "Configurar mención global"
+                "Nueva alerta" if tipo == "sala" else "Mención global"
             ),
             transient_for=parent,
             modal=True,
