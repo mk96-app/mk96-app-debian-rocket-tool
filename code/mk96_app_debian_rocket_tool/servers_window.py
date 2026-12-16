@@ -12,6 +12,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
 
+from mk96_app_debian_rocket_tool.action_buttons import delete_button
 from mk96_app_debian_rocket_tool import autostart, secret_store
 from mk96_app_debian_rocket_tool.async_utils import run_in_thread
 from mk96_app_debian_rocket_tool.config import normalize_server, remove_server_exposures
@@ -279,10 +280,9 @@ class ServersWindow(Gtk.Box):
         action_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
 
         if existing_server is not None:
-            delete_button = Gtk.Button(label="Eliminar servidor")
-            delete_button.get_style_context().add_class("destructive-action")
-            delete_button.connect("clicked", lambda _b: self._confirm_delete(servidor_id))
-            action_row.pack_end(delete_button, False, False, 0)
+            delete_server_button = delete_button("Eliminar servidor")
+            delete_server_button.connect("clicked", lambda _b: self._confirm_delete(servidor_id))
+            action_row.pack_end(delete_server_button, False, False, 0)
 
         save_button = Gtk.Button(label="Guardar")
         save_button.get_style_context().add_class("suggested-action")

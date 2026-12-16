@@ -265,10 +265,13 @@ class RestClient:
     ) -> list:
         return parse_history_messages(self._history_page(room_id, tipo, count, oldest))
 
-    def history_before(self, room_id: str, tipo: str, count: int, latest: str | None) -> list:
+    def history_before(
+        self, room_id: str, tipo: str, count: int, latest: str | None, oldest: str | None = None
+    ) -> list:
         """Página cruda (más recientes primero) de mensajes anteriores a `latest`; sin
-        `latest`, la última página. Sirve de cursor para la API local."""
-        return self._history_page(room_id, tipo, count, None, latest=latest)
+        `latest`, la última página. Con `oldest`, solo los posteriores a esa fecha. Sirve
+        de cursor para la API local."""
+        return self._history_page(room_id, tipo, count, oldest, latest=latest)
 
     def room_history_since(self, room_id: str, tipo: str, oldest: str | None) -> list:
         """Todos los mensajes posteriores a `oldest`, paginando -una ráfaga de más de
@@ -291,11 +294,13 @@ class RestClient:
             raise ValueError(f"Estado de presencia desconocido: {status}")
         self._request("POST", "users.setStatus", body={"status": status})
 
-    def send_message(self, room_id: str, text: str) -> dict:
-        """Envía el mensaje y devuelve el id y la fecha que le asignó el servidor."""
-        response = self._request(
-            "POST", "chat.postMessage", body={"roomId": room_id, "text": text}
-        )
+    def send_message(self, room_id: str, text: str, thread_id: str | None = None) -> dict:
+        """Envía el mensaje (en el hilo `thread_id` si se indica) y devuelve el id y la
+        fecha que le asignó el servidor."""
+        body = {"roomId": room_id, "text": text}
+        if thread_id is not None:
+            body["tmid"] = thread_id
+        response = self._request("POST", "chat.postMessage", body=body)
         message = response["message"]
         return {"id": message["_id"], "ts": message["ts"]}
 

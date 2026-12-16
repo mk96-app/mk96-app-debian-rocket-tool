@@ -16,6 +16,8 @@ from .local_api_sessions import (
 
 SETTING_ALLOW_EDITING = "Message_AllowEditing"
 SETTING_ALLOW_DELETING = "Message_AllowDeleting"
+# Subscription types offered as rooms: channel, private group, direct message.
+LISTED_ROOM_TYPES = ("c", "p", "d")
 
 
 @dataclass(frozen=True)
@@ -70,13 +72,26 @@ def fetch_server_access(client) -> ServerAccess:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class RoomListing:
+    """One room or DM of the owner. `name` is the room name (a DM: the other user's
+    username), `display_name` the visible name if any, `room_type` the subscription type
+    (c, p, d...)."""
+
+    room_id: str
+    name: str
+    display_name: str | None
+    room_type: str
+
+
 @dataclass(frozen=True)
 class ServerSnapshot:
-    """Everything needed to answer "what may the user do in room X" for one server.
-    Never mutated once built: a refresh builds a new one."""
+    """Everything needed to answer "what may the user do in room X" for one server, plus
+    the owner's room list. Never mutated once built: a refresh builds a new one."""
 
     access: ServerAccess
     rooms: dict[str, tuple[frozenset[str], bool]]  # room id -> (room roles, read-only)
+    listings: tuple[RoomListing, ...] = ()
 
 
 def exposure_capabilities(snapshot: ServerSnapshot | None, room_id: str) -> frozenset[str]:
@@ -89,11 +104,16 @@ def exposure_capabilities(snapshot: ServerSnapshot | None, room_id: str) -> froz
 
 
 def fetch_server_snapshot(client) -> ServerSnapshot:
-    """Network: access plus the room roles/read-only flags of every subscription. Raises
-    the client's RestApiError/AuthError on failure."""
+    """Network: access plus the room roles/read-only flags and the room list of every
+    subscription (one subscriptions request). Raises the client's RestApiError/AuthError
+    on failure."""
     access = fetch_server_access(client)
-    rooms = room_access_from_subscriptions(client.list_subscriptions())
-    return ServerSnapshot(access, rooms)
+    subscriptions = client.list_subscriptions()
+    return ServerSnapshot(
+        access,
+        room_access_from_subscriptions(subscriptions),
+        room_listings_from_subscriptions(subscriptions),
+    )
 
 
 def room_access_from_subscriptions(
@@ -105,3 +125,16 @@ def room_access_from_subscriptions(
         for sub in subscriptions
         if sub.get("rid")
     }
+
+
+def room_listings_from_subscriptions(subscriptions: list[dict]) -> tuple[RoomListing, ...]:
+    """Owner's channels, private groups and DMs from subscription records, sorted by name
+    (case-insensitive). Entries without a room id or a name, and other room types
+    (omnichannel and the like, where history and posting do not work), are skipped."""
+    listings = [
+        RoomListing(sub["rid"], sub["name"], sub.get("fname") or None, sub["t"])
+        for sub in subscriptions
+        if sub.get("rid") and sub.get("name") and sub.get("t") in LISTED_ROOM_TYPES
+    ]
+    listings.sort(key=lambda listing: listing.name.lower())
+    return tuple(listings)

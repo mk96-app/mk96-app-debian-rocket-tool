@@ -6,6 +6,7 @@ shown unticked and disabled, and its stored flag is left as it is."""
 
 import logging
 import os
+from collections.abc import Callable, Iterable
 from datetime import datetime
 
 import gi
@@ -14,13 +15,11 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import GLib, Gtk, Pango
 
+from mk96_app_debian_rocket_tool.action_buttons import delete_button, edit_button
 from mk96_app_debian_rocket_tool.api_approval_dialog import (
-    GRID_PERMISSIONS,
     NO_PREFIX_LABEL,
     build_prefix_combo,
-    check_state,
     prefix_combo_template_id,
-    short_path,
 )
 from mk96_app_debian_rocket_tool.config import (
     API_CLIPBOARD_SECONDS_OPTIONS,
@@ -28,14 +27,17 @@ from mk96_app_debian_rocket_tool.config import (
     API_TTL_HOURS_OPTIONS,
     describe_clipboard_seconds,
     describe_ttl,
+    normalize_exposure,
     add_exposure,
     add_template,
     all_templates,
+    find_exposure,
     find_template,
     is_builtin_template,
     remove_exposure,
     remove_template,
     set_default_template,
+    set_exposure_enabled,
     set_exposure_permissions,
     update_template,
 )
@@ -43,75 +45,147 @@ from mk96_app_debian_rocket_tool.gtk_helpers import open_room_picker
 from mk96_app_debian_rocket_tool.local_api_server import socket_path
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     PERMISSION_CONFIG_KEYS,
+    PERMISSION_READ,
     PERMISSIONS,
     Session,
+    TemporaryGrant,
+    available_permissions,
+    exposure_permissions,
     render_prefix,
+)
+from mk96_app_debian_rocket_tool.rooms_table import (
+    GRID_PERMISSIONS,
+    PERMISSION_FULL_NAMES,
+    RoomsTable,
+    all_included,
+    BUTTON_ROW_HEIGHT,
+    bulk_include,
+    check_state,
+    darken_list,
+    list_search_entry,
+    placeholder_label,
+    text_matches,
+    unpadded_row,
 )
 
 logger = logging.getLogger(__name__)
 
 SESSION_FIELD_SEPARATOR = " · "
 ROOM_TYPE_DIRECT = "d"
-ROOM_ROW_BORDER = 6  # px around each exposed-room row; the column header repeats it
-ROOM_ROW_SPACING = 8
-PERMISSION_COLUMN_WIDTH = 36  # px; fits a short header and a checkbox
-TABLES_GAP = 14  # px of extra room above and below the lines between the tab's sections
+SESSION_ROW_BORDER = 6  # px around each session row; its check column title repeats it
+SESSION_ROW_HEIGHT = 48  # px of a session row (two lines and its buttons, Yaru)
+SESSIONS_MIN_ROWS = 2  # the sessions list never shows fewer before scrolling
+EXPOSED_ROOMS_ROWS = 4  # the exposed rooms list is this tall; more rooms scroll
+# px of extra room above and below the lines between the tab's sections (less above)
+SEPARATOR_GAP_TOP = 6
+SEPARATOR_GAP_BOTTOM = 10
 DEFAULTS_SECTION_TITLE = "Valores por defecto"
-DEFAULTS_WINDOW_TITLE = "Valores por defecto de sesión"
+DEFAULTS_PAIR_GAP = 24  # px between the first and second pair of each defaults row
+DEFAULTS_WINDOW_TITLE = "Valores por defecto"
 MAX_READ_TOOLTIP = "Cuántos mensajes hacia atrás puede leer una sesión, como máximo"
 CLIPBOARD_TOOLTIP = "Tras copiar un token, se borra del portapapeles pasado este tiempo si sigue ahí"
 STATUS_CONNECTED = "conectado"
-STATUS_ERROR_MARKUP = '<span foreground="#c01c28">{}</span>'
+# Same colours as the servers tab (servers_window.STATUS_COLORS).
+API_STATE_COLORS = {"running": "#2ec27e", "off": "#9a9996", "error": "#e01b24"}
+API_OFF_TEXT = "Desactivada"
+API_STARTING_TEXT = "Activa, sin escuchar todavía"
+NO_SOCKET_TEXT = "no disponible (falta XDG_RUNTIME_DIR)"
+CONNECT_SERVER_HINT = "Conecta el servidor"
+ENABLE_ROOM_TOOLTIP = "Habilitada (si no, invisible para la API)"
+ENABLE_ALL_ROOMS_TOOLTIP = "Habilitar o deshabilitar todas"
+NO_EXPOSED_ROOMS_TEXT = "Este servidor no tiene salas expuestas."
+NO_SESSIONS_TEXT = "No hay sesiones activas."
+API_OFF_HINT = "Activa la API"
+NO_SESSION_ROOMS_HINT = "Habilita una sala con permisos"
+SESSION_ACTIVE_TOOLTIP = "Activa (desmarca para pausarla)"
+SESSION_PAUSED_TOOLTIP = "Pausada: marca para reanudarla"
+ACTIVATE_ALL_SESSIONS_TOOLTIP = "Activar o pausar todas"
+ENABLE_LABEL = "Conectar"
+DISABLE_LABEL = "Desconectar"
+TEMPORARY_COUNT_TEXT = "+{} temporales"
 
 
-def _expiry_text(expires_at: datetime | None, now: datetime) -> str:
-    """`caduca HH:MM` in local time, with the date `dd/mm` when the expiry is not today
+NO_EXPIRY_TEXT = "sin caducidad"
+
+
+def expiry_value(expires_at: datetime | None, now: datetime) -> str:
+    """`HH:MM` in local time, with the date `dd/mm` when the expiry is not today
     (`dd/mm/yyyy` when it falls in another year); `sin caducidad` for a session that never
     expires."""
     if expires_at is None:
-        return "sin caducidad"
+        return NO_EXPIRY_TEXT
     expires_local = expires_at.astimezone()
     if expires_local.date() == now.astimezone().date():
-        when = f"{expires_local:%H:%M}"
-    elif expires_local.year == now.astimezone().year:
-        when = f"{expires_local:%d/%m %H:%M}"
-    else:
-        when = f"{expires_local:%d/%m/%Y %H:%M}"
-    return f"caduca {when}"
+        return f"{expires_local:%H:%M}"
+    if expires_local.year == now.astimezone().year:
+        return f"{expires_local:%d/%m %H:%M}"
+    return f"{expires_local:%d/%m/%Y %H:%M}"
 
 
-def describe_session(
-    session: Session, exposures_by_id: dict[str, dict], home: str, now: datetime
-) -> tuple[str, str]:
-    """Two lines for the session list: `client   Program · Folder` and
-    `#room (leer, publicar), ... · prefijo <text|sin prefijo> · caduca HH:MM`, each room
-    with its granted permissions in PERMISSIONS order (leer, publicar, editar, borrar,
-    limpiar). A room that is no longer in the config is shown by its id."""
-    first = f"{session.client_name}   {session.program}{SESSION_FIELD_SEPARATOR}" + short_path(
-        session.cwd, home
+def expiry_text(expires_at: datetime | None, now: datetime) -> str:
+    """`caduca <expiry_value>`, or `sin caducidad` for a session that never expires."""
+    if expires_at is None:
+        return NO_EXPIRY_TEXT
+    return f"caduca {expiry_value(expires_at, now)}"
+
+
+def _temporary_text(temporary: Iterable[TemporaryGrant], now: datetime) -> str | None:
+    """`+N temporales`, N = permissions across the temporary grants still active at `now`
+    (pure: ended grants still in the list are skipped); None when there are none."""
+    count = sum(
+        len(grant.permissions)
+        for grant in temporary
+        if grant.expires_at is None or grant.expires_at > now
     )
-    rooms = []
-    for room_id, grant in session.grants.items():
-        exposure = exposures_by_id.get(room_id)
-        name = describe_exposure_room(exposure) if exposure is not None else room_id
-        permissions = ", ".join(
-            PERMISSION_CONFIG_KEYS[p] for p in PERMISSIONS if grant.allows(p)
-        )
-        rooms.append(f"{name} ({permissions})")
-    prefix = session.options.prefix_template
+    return TEMPORARY_COUNT_TEXT.format(count) if count else None
+
+
+PAUSED_TEXT = "pausada"
+
+
+def _room_count_text(count: int) -> str:
+    if count == 0:
+        return "sin salas"
+    return "1 sala" if count == 1 else f"{count} salas"
+
+
+def describe_session(session: Session, now: datetime) -> tuple[str, str]:
+    """Two short lines for the session list: `client · origin` (the program, or `Manual`) and
+    `pausada · N salas · +M temporales · caduca HH:MM`. `pausada` only for a paused session;
+    `+M temporales` counts the permissions of the active temporary grants, only when there
+    is any. The details (rooms, permissions, prefix, folder) are in the "Gestionar" window."""
+    first = SESSION_FIELD_SEPARATOR.join((session.client_name, session.program))
+    # Copy: a request thread may add a grant meanwhile.
+    temporary = _temporary_text(list(session.temporary), now)
     second = SESSION_FIELD_SEPARATOR.join(
-        (
-            ", ".join(rooms),
-            f"prefijo {prefix.strip()}" if prefix is not None else NO_PREFIX_LABEL.lower(),
-            _expiry_text(session.expires_at, now),
+        filter(
+            None,
+            (
+                PAUSED_TEXT if session.paused else None,
+                _room_count_text(len(session.grants)),
+                temporary,
+                expiry_text(session.expires_at, now),
+            ),
         )
     )
     return first, second
 
 
-def describe_session_short(client_name: str, expires_at: datetime | None, now: datetime) -> str:
-    """Tray label: `client · caduca HH:MM`, same expiry rules as describe_session."""
-    return SESSION_FIELD_SEPARATOR.join((client_name, _expiry_text(expires_at, now)))
+def describe_session_short(
+    client_name: str,
+    expires_at: datetime | None,
+    now: datetime,
+    temporary: Iterable[TemporaryGrant] = (),
+    paused: bool = False,
+) -> str:
+    """Tray label: `client · caduca HH:MM`, same expiry rules as describe_session, with
+    `pausada` after the client for a paused session, plus ` · +N temporales` when the
+    session has active temporary grants (`temporary`)."""
+    parts = [client_name] + ([PAUSED_TEXT] if paused else []) + [expiry_text(expires_at, now)]
+    temporary_text = _temporary_text(temporary, now)
+    if temporary_text is not None:
+        parts.append(temporary_text)
+    return SESSION_FIELD_SEPARATOR.join(parts)
 
 
 def describe_exposure_room(exposure: dict) -> str:
@@ -122,8 +196,11 @@ def describe_exposure_room(exposure: dict) -> str:
 
 
 LOCK_SUFFIX = " 🔒"
-EXAMPLE_CLIENT_NAME = "claude-code"
-EXAMPLE_MESSAGE = "este es tu mensaje"
+EXAMPLE_CLIENT_NAME = "cliente"
+EXAMPLE_MESSAGE = "mensaje"
+# The example line is always this wide and cut with "…" past it: changing the prefix never
+# resizes the window.
+EXAMPLE_MAX_CHARS = 36
 
 
 def _default_template(api_local: dict) -> dict | None:
@@ -133,23 +210,43 @@ def _default_template(api_local: dict) -> dict | None:
     return next((t for t in all_templates(api_local) if t["id"] == default_id), None)
 
 
-def describe_defaults(api_local: dict) -> str:
-    """One short line with the session defaults, shown in the tab under the rooms."""
+def describe_defaults(api_local: dict) -> tuple[tuple[tuple[str, str], ...], ...]:
+    """The session defaults as two rows of (title, value) pairs, shown in the tab under the
+    rooms as an aligned table."""
     template = _default_template(api_local)
     prefix = template["nombre"] if template else NO_PREFIX_LABEL
-    return SESSION_FIELD_SEPARATOR.join(
+    return (
         (
-            f"Duración: {describe_ttl(api_local['ttl_horas'])}",
-            f"Máx. mensajes: {api_local['max_mensajes_lectura']}",
-            f"Prefijo: {prefix}",
-            f"Portapapeles: {describe_clipboard_seconds(api_local['portapapeles_segundos'])}",
-        )
+            ("Duración:", describe_ttl(api_local["ttl_horas"])),
+            ("Máx. mensajes:", str(api_local["max_mensajes_lectura"])),
+        ),
+        (
+            ("Prefijo:", prefix),
+            ("Portapapeles:", describe_clipboard_seconds(api_local["portapapeles_segundos"])),
+        ),
     )
 
 
 def prefix_example(template_text: str | None) -> str:
     """How a message looks with that prefix template (None = no prefix)."""
-    return f'Ejemplo: "{render_prefix(template_text, EXAMPLE_CLIENT_NAME)}{EXAMPLE_MESSAGE}"'
+    return f'Ej: "{render_prefix(template_text, EXAMPLE_CLIENT_NAME)}{EXAMPLE_MESSAGE}"'
+
+
+def new_session_blocker(
+    running: bool, exposures: list[dict], capabilities_for: Callable[[dict], frozenset[str]]
+) -> str | None:
+    """Why "+ Nueva sesión" is disabled (None: it is not): the API must be listening and
+    some enabled room must have a permission to give (config and Rocket.Chat)."""
+    if not running:
+        return API_OFF_HINT
+    if not any(e["habilitada"] and available_permissions(e, capabilities_for(e)) for e in exposures):
+        return NO_SESSION_ROOMS_HINT
+    return None
+
+
+def enabled_rooms_text(enabled: int, total: int) -> str:
+    """The line under the exposed rooms: how many the API can see."""
+    return f"{enabled} de {total} habilitadas"
 
 
 def flags_from_checks(active: dict[str, bool], capabilities: frozenset[str]) -> dict[str, bool]:
@@ -163,10 +260,25 @@ def flags_from_checks(active: dict[str, bool], capabilities: frozenset[str]) -> 
     }
 
 
+def api_state_text(
+    enabled: bool, running: bool, error: str | None, socket: str | None
+) -> tuple[str, str]:
+    """(text, colour key of API_STATE_COLORS) of the state shown next to the
+    Activar/Desactivar button: listening (with the socket path), an error, off, or switched
+    on but not listening yet."""
+    if running:
+        return f"Activa · {socket or NO_SOCKET_TEXT}", "running"
+    if error:
+        return error, "error"
+    if not enabled:
+        return API_OFF_TEXT, "off"
+    return API_STARTING_TEXT, "off"
+
+
 def _section_separator() -> Gtk.Separator:
     separator = Gtk.Separator()
-    separator.set_margin_top(TABLES_GAP)
-    separator.set_margin_bottom(TABLES_GAP)
+    separator.set_margin_top(SEPARATOR_GAP_TOP)
+    separator.set_margin_bottom(SEPARATOR_GAP_BOTTOM)
     return separator
 
 
@@ -174,6 +286,34 @@ def _icon_button(icon_name: str, tooltip: str) -> Gtk.Button:
     button = Gtk.Button.new_from_icon_name(icon_name, Gtk.IconSize.BUTTON)
     button.set_tooltip_text(tooltip)
     return button
+
+
+LIST_ADD_BUTTON_WIDTH = 150  # px, the same for "+ Añadir sala" and "+ Nueva sesión"
+GO_BACK = object()  # "Atrás" in the permissions step of "+ Añadir sala"
+ROOM_PERMISSIONS_DIALOG_WIDTH = 380
+ROOM_PERMISSIONS_PER_ROW = 3  # 3 + 2 checkboxes, so they use the dialog's width
+
+
+def _list_header(title: str, search: Gtk.SearchEntry, add_button: Gtk.Button) -> Gtk.Box:
+    """A list's title row, the same in every section: the title on the left, then the search
+    box and the add button together on the right, both with a fixed width."""
+    header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    header.pack_start(_section_title(title), True, True, 0)
+    add_button.set_size_request(LIST_ADD_BUTTON_WIDTH, -1)
+    header.pack_end(add_button, False, False, 0)
+    header.pack_end(search, False, False, 0)
+    return header
+
+
+def _filter_list(
+    list_box: Gtk.ListBox, search: Gtk.SearchEntry, search_texts: dict[Gtk.ListBoxRow, str]
+) -> None:
+    """Show only the rows whose text (`search_texts`, kept up to date by whoever fills
+    the list) contains what is typed in `search`, case-insensitive."""
+    list_box.set_filter_func(
+        lambda row: text_matches(search_texts.get(row, ""), search.get_text())
+    )
+    search.connect("search-changed", lambda _entry: list_box.invalidate_filter())
 
 
 def _section_title(text: str) -> Gtk.Label:
@@ -187,7 +327,8 @@ class LocalApiWindow(Gtk.Box):
         """callbacks: on_config_changed(config), on_revoke(session_id),
         capabilities_for(exposure) -> frozenset of permissions the Rocket.Chat user has
         there; optional (absent-safe): on_new_session(), on_copy_token(session_id),
-        on_renew(session_id), on_opened() (the tab was shown)."""
+        on_manage(session_id), on_pause(session_id, paused), on_opened() (the tab was
+        shown)."""
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self._config = config
         self._callbacks = callbacks
@@ -201,23 +342,27 @@ class LocalApiWindow(Gtk.Box):
         content.set_border_width(12)
         self.pack_start(content, True, True, 0)
 
-        self._enable_check = Gtk.CheckButton(label="Activar API local")
-        self._enable_check.set_active(config["api_local"]["activa"])
-        self._enable_handler = self._enable_check.connect("toggled", self._on_enable_toggled)
-        content.pack_start(self._enable_check, False, False, 0)
-
-        path = socket_path(os.environ.get("XDG_RUNTIME_DIR"))
-        socket_text = f"Socket: {path}" if path else "Socket: no disponible (falta XDG_RUNTIME_DIR)"
-        socket_label = Gtk.Label(label=socket_text, xalign=0, selectable=True)
-        socket_label.set_margin_start(24)
-        socket_label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
-        content.pack_start(socket_label, False, False, 0)
-
-        self._status_label = Gtk.Label(xalign=0)
-        self._status_label.set_margin_start(24)
-        self._status_label.set_line_wrap(True)
-        self._status_label.set_no_show_all(True)
-        content.pack_start(self._status_label, False, False, 0)
+        # Like Conectar/Desconectar in the servers tab: the button, then the state.
+        self._api_running = False
+        self._api_error: str | None = None
+        self._socket_path = socket_path(os.environ.get("XDG_RUNTIME_DIR"))
+        state_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        # Both labels live in a stack, which is as wide as the longest one: the button
+        # keeps its size when its text changes.
+        self._enable_button = Gtk.Button()
+        self._enable_labels = Gtk.Stack()
+        for text in (ENABLE_LABEL, DISABLE_LABEL):
+            label = Gtk.Label(label=text)
+            label.show()  # a stack only switches to a visible child
+            self._enable_labels.add_named(label, text)
+        self._enable_button.add(self._enable_labels)
+        self._enable_button.connect("clicked", self._on_enable_clicked)
+        state_row.pack_start(self._enable_button, False, False, 0)
+        self._state_label = Gtk.Label(xalign=0, selectable=True)
+        self._state_label.set_line_wrap(True)
+        state_row.pack_start(self._state_label, True, True, 0)
+        content.pack_start(state_row, False, False, 0)
+        self._refresh_api_state()
 
         server_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         server_row.pack_start(Gtk.Label(label="Servidor:", xalign=0), False, False, 0)
@@ -228,10 +373,11 @@ class LocalApiWindow(Gtk.Box):
         )
         server_row.pack_start(self._server_combo, True, True, 0)
         content.pack_start(server_row, False, False, 0)
+        content.pack_start(_section_separator(), False, False, 0)
 
         # The defaults window (and the template dialog it opens) while it is open.
         self._defaults_dialog: Gtk.Dialog | None = None
-        content.pack_start(self._build_rooms_section(), True, True, 0)
+        content.pack_start(self._build_rooms_section(), False, False, 0)
         content.pack_start(_section_separator(), False, False, 0)
         content.pack_start(self._build_defaults_section(), False, False, 0)
         content.pack_start(_section_separator(), False, False, 0)
@@ -240,7 +386,6 @@ class LocalApiWindow(Gtk.Box):
         self._refresh_server_combo()
         self._refresh_sessions()
         self.show_all()
-        self._status_label.hide()
         # A notebook page is mapped when it becomes the visible tab.
         self.connect("map", lambda _widget: self._call_optional("on_opened"))
 
@@ -249,9 +394,7 @@ class LocalApiWindow(Gtk.Box):
     def set_config(self, config: dict) -> None:
         """Sync changes made outside this tab (servers added/removed) keeping the selection."""
         self._config = config
-        self._enable_check.handler_block(self._enable_handler)
-        self._enable_check.set_active(config["api_local"]["activa"])
-        self._enable_check.handler_unblock(self._enable_handler)
+        self._refresh_api_state()
         self._refresh_server_combo()
         self._refresh_rooms_list()
         self._refresh_defaults_summary()
@@ -269,19 +412,16 @@ class LocalApiWindow(Gtk.Box):
         if servidor_id == self._selected_server_id:
             self._refresh_add_button()
 
-    def set_status(self, text: str | None) -> None:
-        """Error line under the switch (no XDG_RUNTIME_DIR, socket owned by another
-        instance...); None clears it."""
-        if text:
-            self._status_label.set_markup(STATUS_ERROR_MARKUP.format(GLib.markup_escape_text(text)))
-            self._status_label.show()
-        else:
-            self._status_label.set_text("")
-            self._status_label.hide()
+    def set_status(self, error: str | None, running: bool) -> None:
+        """Whether the API is listening, and why it could not start (no XDG_RUNTIME_DIR,
+        socket owned by another instance...; None: no error)."""
+        self._api_error = error
+        self._api_running = running
+        self._refresh_api_state()
+        self._refresh_new_session_button()
 
     def set_sessions(self, rows: list[tuple[str, tuple[str, str], bool]]) -> None:
-        """rows: (session_id, (line1, line2), can_renew), see describe_session; can_renew
-        for sessions that have an expiry. Every session's token can be copied."""
+        """rows: (session_id, (line1, line2), paused), see describe_session."""
         self._sessions = list(rows)
         self._refresh_sessions()
 
@@ -290,9 +430,21 @@ class LocalApiWindow(Gtk.Box):
     def _emit_config_changed(self) -> None:
         self._callbacks["on_config_changed"](self._config)
 
-    def _on_enable_toggled(self, check) -> None:
-        self._config["api_local"]["activa"] = check.get_active()
+    def _on_enable_clicked(self, _button) -> None:
+        api = self._config["api_local"]
+        api["activa"] = not api["activa"]
+        self._refresh_api_state()
         self._emit_config_changed()
+
+    def _refresh_api_state(self) -> None:
+        enabled = self._config["api_local"]["activa"]
+        self._enable_labels.set_visible_child_name(DISABLE_LABEL if enabled else ENABLE_LABEL)
+        text, color_key = api_state_text(
+            enabled, self._api_running, self._api_error, self._socket_path
+        )
+        color = API_STATE_COLORS[color_key]
+        escaped = GLib.markup_escape_text(text)
+        self._state_label.set_markup(f'<span foreground="{color}">{escaped}</span>')
 
     def _server_label(self, server: dict) -> str:
         connected = self._server_status.get(server["id"]) == STATUS_CONNECTED
@@ -325,137 +477,76 @@ class LocalApiWindow(Gtk.Box):
     # -- Exposed rooms -------------------------------------------------------------------
 
     def _build_rooms_section(self) -> Gtk.Box:
+        """The exposed rooms of the selected server, in the shared rooms table: a check to
+        enable each room (a disabled one is invisible to the API but keeps its permissions),
+        its permissions (the config flags) and a bin button."""
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        # The header and every room row share one width per column (size groups), so each
-        # abbreviation sits centred over its checkboxes; the header gets the rows' border.
-        self._permission_columns = [
-            Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL) for _ in GRID_PERMISSIONS
-        ]
-        self._remove_column = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
-        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=ROOM_ROW_SPACING)
-        header.set_margin_start(ROOM_ROW_BORDER)
-        header.set_margin_end(ROOM_ROW_BORDER)
-        header.pack_start(_section_title("Salas expuestas"), True, True, 0)
-        for (_permission, abbreviation, full_name), column in zip(
-            GRID_PERMISSIONS, self._permission_columns
-        ):
-            title = Gtk.Label(label=abbreviation)
-            title.set_tooltip_text(full_name)
-            title.set_size_request(PERMISSION_COLUMN_WIDTH, -1)
-            title.set_xalign(0.5)
-            column.add_widget(title)
-            header.pack_start(title, False, False, 0)
-        spacer = Gtk.Box()
-        self._remove_column.add_widget(spacer)
-        header.pack_start(spacer, False, False, 0)
-        box.pack_start(header, False, False, 0)
-        self._rooms_header = header
-        self._rooms_header_spacer = spacer
-
-        self._rooms_list = Gtk.ListBox()
-        self._rooms_list.connect("size-allocate", lambda *_args: self._align_rooms_header())
-        self._rooms_list.set_selection_mode(Gtk.SelectionMode.NONE)
-        placeholder = Gtk.Label(label="Este servidor no tiene salas expuestas.")
-        placeholder.set_margin_top(16)
-        placeholder.set_margin_bottom(16)
-        placeholder.show()
-        self._rooms_list.set_placeholder(placeholder)
-        scroller = Gtk.ScrolledWindow()
-        scroller.set_shadow_type(Gtk.ShadowType.IN)
-        scroller.set_min_content_height(100)
-        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scroller.add(self._rooms_list)
-        box.pack_start(scroller, True, True, 0)
-
-        add_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self._add_button = Gtk.Button(label="+ Añadir sala")
+        self._add_button.set_size_request(LIST_ADD_BUTTON_WIDTH, -1)
         self._add_button.connect("clicked", lambda _b: self._add_room())
-        add_row.pack_start(self._add_button, False, False, 0)
-        self._add_hint = Gtk.Label(
-            label="Conecta este servidor para poder añadir salas.", xalign=0
+        self._rooms_table = RoomsTable(
+            [],
+            {},
+            self._capabilities_for,
+            title_markup="<b>Salas expuestas</b>",
+            # Here the owner sets the config flags themselves: any permission can be ticked.
+            allowed_for=lambda _exposure: frozenset(PERMISSIONS),
+            name_for=describe_exposure_room,
+            always_includable=True,
+            include_tooltip=ENABLE_ROOM_TOOLTIP,
+            master_tooltip=ENABLE_ALL_ROOMS_TOOLTIP,
+            count_text=enabled_rooms_text,
+            header_widgets=[self._add_button],
+            extra_titles=("",),
+            row_extras=self._exposure_extras,
+            empty_text=NO_EXPOSED_ROOMS_TEXT,
+            min_rows=EXPOSED_ROOMS_ROWS,
+            max_rows=EXPOSED_ROOMS_ROWS,
+            row_height=BUTTON_ROW_HEIGHT,
+            darker=True,
         )
-        add_row.pack_start(self._add_hint, False, False, 0)
-        box.pack_start(add_row, False, False, 0)
+        self._rooms_table.connect_row_changed(self._on_exposure_changed)
+        box.pack_start(self._rooms_table.widget, False, False, 0)
+
+        # Says why "+ Añadir sala" is disabled; shown under the list only then.
+        self._add_hint = Gtk.Label(xalign=0)
+        self._add_hint.set_markup(
+            f'<span foreground="{API_STATE_COLORS["error"]}">{CONNECT_SERVER_HINT}</span>'
+        )
+        self._add_hint.set_no_show_all(True)
+        box.pack_start(self._add_hint, False, False, 0)
         return box
 
-    def _align_rooms_header(self) -> None:
-        """Line the header's right edge up with the rows' "Quitar" buttons. The list's
-        frame and row padding come from the desktop theme, so the header's end margin is
-        corrected from the real positions instead of a fixed number of pixels."""
-        buttons = [w for w in self._remove_column.get_widgets() if isinstance(w, Gtk.Button)]
-        if not buttons or not buttons[0].get_mapped():
-            return
-        container = self._rooms_header.get_parent()
-        button = buttons[0]
-        button_x, _y = button.translate_coordinates(container, 0, 0)
-        button_right = button_x + button.get_allocated_width()
-        margin = max(0, container.get_allocated_width() - button_right)
-        if margin == self._rooms_header.get_margin_end():
-            return
-        # Deferred: changing a margin while the list is being allocated would re-enter layout.
-        GLib.idle_add(lambda: self._rooms_header.set_margin_end(margin) and False)
-
-    def _build_exposure_row(self, exposure: dict) -> Gtk.Box:
-        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=ROOM_ROW_SPACING)
-        row.set_border_width(ROOM_ROW_BORDER)
-        label = Gtk.Label(label=describe_exposure_room(exposure), xalign=0)
-        label.set_ellipsize(Pango.EllipsizeMode.END)
-        row.pack_start(label, True, True, 0)
-
-        capabilities = self._capabilities_for(exposure)
-        checks: dict[str, Gtk.CheckButton] = {}
-        cells: list[Gtk.Box] = []
-        for (permission, _abbreviation, _full_name), column in zip(
-            GRID_PERMISSIONS, self._permission_columns
-        ):
-            stored = exposure[PERMISSION_CONFIG_KEYS[permission]]
-            active, sensitive, tooltip = check_state(permission, stored, True, capabilities)
-            check = Gtk.CheckButton()
-            check.set_active(active)
-            check.set_sensitive(sensitive)
-            check.set_tooltip_text(tooltip)
-            # A check button draws its box at its left edge, so it is centred inside a
-            # column-wide cell instead of being stretched to the column width.
-            check.set_halign(Gtk.Align.CENTER)
-            # Natural height only: stretched to the row, its focus ring became a tall
-            # outline that the row clipped at the top.
-            check.set_valign(Gtk.Align.CENTER)
-            cell = Gtk.Box()
-            cell.pack_start(check, True, False, 0)
-            column.add_widget(cell)
-            cells.append(cell)
-            checks[permission] = check
-
-        def on_permissions_toggled(_widget) -> None:
-            active = {permission: check.get_active() for permission, check in checks.items()}
-            set_exposure_permissions(
-                self._config, exposure["id"], flags_from_checks(active, capabilities)
-            )
-            self._emit_config_changed()
-
-        for check in checks.values():
-            check.connect("toggled", on_permissions_toggled)
-        for cell in cells:
-            row.pack_start(cell, False, False, 0)
-
-        remove_button = Gtk.Button(label="Quitar")
-        remove_button.get_style_context().add_class("destructive-action")
+    def _exposure_extras(self, exposure: dict) -> list[Gtk.Widget]:
+        remove_button = delete_button("Eliminar")
         remove_button.connect("clicked", lambda _b: self._remove_room(exposure["id"]))
-        self._remove_column.add_widget(remove_button)
-        row.pack_start(remove_button, False, False, 0)
-        return row
+        return [remove_button]
+
+    def _on_exposure_changed(self, exposure_id: str, enabled: bool, ticked: frozenset[str]) -> None:
+        """The owner changed a row: save its enabled flag and its permission flags (those
+        the Rocket.Chat user lacks keep their stored value, see flags_from_checks)."""
+        exposure = find_exposure(self._config, exposure_id)
+        if exposure is None:
+            return
+        active = {permission: permission in ticked for permission in PERMISSIONS}
+        set_exposure_enabled(self._config, exposure_id, enabled)
+        set_exposure_permissions(
+            self._config, exposure_id, flags_from_checks(active, self._capabilities_for(exposure))
+        )
+        self._emit_config_changed()
+        self._refresh_new_session_button()
 
     def _refresh_rooms_list(self) -> None:
-        for child in self._rooms_list.get_children():
-            self._rooms_list.remove(child)
-        for exposure in self._config["api_local"]["salas"]:
-            if exposure["servidor_id"] == self._selected_server_id:
-                list_row = Gtk.ListBoxRow()
-                list_row.set_activatable(False)
-                list_row.add(self._build_exposure_row(exposure))
-                self._rooms_list.add(list_row)
-        self._rooms_list.show_all()
+        exposures = [
+            e for e in self._config["api_local"]["salas"] if e["servidor_id"] == self._selected_server_id
+        ]
+        self._rooms_table.set_rooms(
+            exposures,
+            {e["id"]: exposure_permissions(e) for e in exposures},
+            {e["id"] for e in exposures if e["habilitada"]},
+        )
         self._refresh_add_button()
+        self._refresh_new_session_button()
 
     def _refresh_add_button(self) -> None:
         """Picking a room needs the server's room list, so it requires a connection."""
@@ -471,12 +562,72 @@ class LocalApiWindow(Gtk.Box):
         if servidor_id is None:
             return
         known_rooms = self._known_rooms_by_server.get(servidor_id, [])
-        room = open_room_picker(self.get_toplevel(), known_rooms)
-        if room is None:
+        # Two steps: the room, then its permissions; "Atrás" goes back to the room.
+        while True:
+            room = open_room_picker(self.get_toplevel(), known_rooms)
+            if room is None:
+                return
+            permissions = self._ask_room_permissions(servidor_id, room)
+            if permissions is not GO_BACK:
+                break
+        if permissions is None:
             return
-        add_exposure(self._config, servidor_id, room)
+        exposure = add_exposure(self._config, servidor_id, room)
+        set_exposure_permissions(self._config, exposure["id"], permissions)
         self._emit_config_changed()
         self._refresh_rooms_list()
+
+    def _ask_room_permissions(self, servidor_id: str, room: dict):
+        """Second step of "+ Añadir sala": the permissions (config flags) of the new room,
+        limited by what the Rocket.Chat user can do there. Returns the flags, GO_BACK
+        ("Atrás") or None (cancelled)."""
+        exposure = normalize_exposure(
+            {
+                "servidor_id": servidor_id,
+                "room_id": room["room_id"],
+                "room_type": room.get("tipo"),
+                "nombre": room.get("nombre", ""),
+            }
+        )
+        capabilities = self._capabilities_for(exposure)
+        dialog = Gtk.Dialog(
+            title="Permisos", transient_for=self.get_toplevel(), modal=True
+        )
+        dialog.set_default_size(ROOM_PERMISSIONS_DIALOG_WIDTH, -1)
+        back = dialog.add_button("Atrás", Gtk.ResponseType.REJECT)
+        # "Atrás" sits apart on the left, so it is not read as one of the closing choices.
+        back.get_parent().set_child_secondary(back, True)
+        dialog.add_button("Cancelar", Gtk.ResponseType.CANCEL)
+        add = dialog.add_button("Añadir", Gtk.ResponseType.OK)
+        add.get_style_context().add_class("suggested-action")
+        box = dialog.get_content_area()
+        box.set_spacing(12)
+        box.set_border_width(18)
+        box.pack_start(_section_title(describe_exposure_room(exposure)), False, False, 0)
+        grid = Gtk.Grid(column_spacing=24, row_spacing=8, column_homogeneous=True)
+        grid.set_margin_bottom(12)  # room between the permissions and the buttons
+        box.pack_start(grid, False, False, 0)
+        checks: dict[str, Gtk.CheckButton] = {}
+        for index, (permission, _abbreviation, _full_name) in enumerate(GRID_PERMISSIONS):
+            active, sensitive, tooltip = check_state(
+                permission, permission == PERMISSION_READ, True, capabilities
+            )
+            check = Gtk.CheckButton(label=PERMISSION_FULL_NAMES[permission])
+            check.set_active(active)
+            check.set_sensitive(sensitive)
+            check.set_tooltip_text(tooltip)
+            row, column = divmod(index, ROOM_PERMISSIONS_PER_ROW)
+            grid.attach(check, column, row, 1, 1)
+            checks[permission] = check
+        dialog.show_all()
+        response = dialog.run()
+        active = {permission: check.get_active() for permission, check in checks.items()}
+        dialog.destroy()
+        if response == Gtk.ResponseType.REJECT:
+            return GO_BACK
+        if response != Gtk.ResponseType.OK:
+            return None
+        return flags_from_checks(active, capabilities)
 
     def _remove_room(self, exposure_id: str) -> None:
         remove_exposure(self._config, exposure_id)
@@ -486,26 +637,35 @@ class LocalApiWindow(Gtk.Box):
     # -- Session defaults -----------------------------------------------------------------
 
     def _build_defaults_section(self) -> Gtk.Box:
-        """Small section under the rooms: the defaults in one line and an "Editar" button
+        """Small section under the rooms: the defaults as a borderless 2x2 table and a pencil (edit) button
         that opens the defaults window."""
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         header.pack_start(_section_title(DEFAULTS_SECTION_TITLE), True, True, 0)
-        edit_button = Gtk.Button(label="Editar")
-        edit_button.connect("clicked", lambda _b: self._open_defaults_window())
-        header.pack_end(edit_button, False, False, 0)
+        defaults_button = edit_button("Editar")
+        defaults_button.connect("clicked", lambda _b: self._open_defaults_window())
+        header.pack_end(defaults_button, False, False, 0)
         box.pack_start(header, False, False, 0)
-        self._defaults_summary = Gtk.Label(xalign=0)
-        self._defaults_summary.set_ellipsize(Pango.EllipsizeMode.END)
+        # Titles and values in their own columns, so both pairs of each row line up.
+        self._defaults_summary = Gtk.Grid(column_spacing=6, row_spacing=2)
         self._defaults_summary.get_style_context().add_class("dim-label")
         box.pack_start(self._defaults_summary, False, False, 0)
         self._refresh_defaults_summary()
         return box
 
     def _refresh_defaults_summary(self) -> None:
-        summary = describe_defaults(self._config["api_local"])
-        self._defaults_summary.set_text(summary)
-        self._defaults_summary.set_tooltip_text(summary)
+        for child in self._defaults_summary.get_children():
+            self._defaults_summary.remove(child)
+        for row, pairs in enumerate(describe_defaults(self._config["api_local"])):
+            for pair_index, (title, value) in enumerate(pairs):
+                column = pair_index * 2
+                title_label = Gtk.Label(label=title, xalign=0)
+                value_label = Gtk.Label(label=value, xalign=0)
+                if pair_index > 0:
+                    title_label.set_margin_start(DEFAULTS_PAIR_GAP)
+                self._defaults_summary.attach(title_label, column, row, 1, 1)
+                self._defaults_summary.attach(value_label, column + 1, row, 1, 1)
+        self._defaults_summary.show_all()
 
     def _open_defaults_window(self) -> None:
         """Modal window: duration, read limit, clipboard clearing time and prefix. Built from the current config on
@@ -552,7 +712,12 @@ class LocalApiWindow(Gtk.Box):
         for combo in (ttl_combo, read_combo, clipboard_combo):
             same_width.add_widget(combo)
 
-        grid.attach(Gtk.Label(label="Prefijo:", xalign=0), 0, 3, 1, 1)
+        # The prefix gets a block of its own under a line: its combo shows only the
+        # template names, its buttons sit next to it and the example line shows the text.
+        prefix_separator = Gtk.Separator()
+        prefix_separator.set_margin_top(4)
+        grid.attach(prefix_separator, 0, 3, 2, 1)
+        grid.attach(_section_title("Prefijo"), 0, 4, 2, 1)
         prefix_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         self._prefix_slot = Gtk.Box()
         prefix_row.pack_start(self._prefix_slot, True, True, 0)
@@ -568,10 +733,13 @@ class LocalApiWindow(Gtk.Box):
         self._remove_template_button.connect("clicked", lambda _b: self._delete_template())
         for button in (add_button, self._edit_template_button, self._remove_template_button):
             prefix_row.pack_start(button, False, False, 0)
-        grid.attach(prefix_row, 1, 3, 1, 1)
+        grid.attach(prefix_row, 0, 5, 2, 1)
         self._prefix_example = Gtk.Label(xalign=0)
+        self._prefix_example.set_ellipsize(Pango.EllipsizeMode.END)
+        self._prefix_example.set_width_chars(EXAMPLE_MAX_CHARS)
+        self._prefix_example.set_max_width_chars(EXAMPLE_MAX_CHARS)
         self._prefix_example.get_style_context().add_class("dim-label")
-        grid.attach(self._prefix_example, 1, 4, 1, 1)
+        grid.attach(self._prefix_example, 0, 6, 2, 1)
         self._rebuild_prefix_combo()
 
         dialog.get_content_area().add(grid)
@@ -593,7 +761,9 @@ class LocalApiWindow(Gtk.Box):
         for child in self._prefix_slot.get_children():
             child.destroy()
         default = _default_template(api)
-        combo = build_prefix_combo(self._prefix_templates, default["id"] if default else None)
+        combo = build_prefix_combo(
+            self._prefix_templates, default["id"] if default else None, with_text=False
+        )
         combo.connect("changed", lambda _c: self._on_prefix_changed())
         self._prefix_combo = combo
         self._prefix_slot.pack_start(combo, True, True, 0)
@@ -696,27 +866,95 @@ class LocalApiWindow(Gtk.Box):
     # -- Sessions -------------------------------------------------------------------------
 
     def _build_sessions_section(self) -> Gtk.Box:
+        """Like the rooms table: a master check over a check per session (on: active, off:
+        paused), the session's two lines (dim while paused) and its buttons."""
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        header.pack_start(_section_title("Sesiones"), True, True, 0)
-        new_button = Gtk.Button(label="+ Nueva sesión")
-        new_button.connect("clicked", lambda _b: self._call_optional("on_new_session"))
-        header.pack_start(new_button, False, False, 0)
-        box.pack_start(header, False, False, 0)
+        self._sessions_search = list_search_entry()
+        self._new_session_button = Gtk.Button(label="+ Nueva sesión")
+        self._new_session_button.connect(
+            "clicked", lambda _b: self._call_optional("on_new_session")
+        )
+        box.pack_start(
+            _list_header("Sesiones", self._sessions_search, self._new_session_button),
+            False,
+            False,
+            0,
+        )
+        self._session_check_column = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+        titles = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        titles.set_margin_start(SESSION_ROW_BORDER + 1)
+        self._sessions_master = Gtk.CheckButton()
+        self._sessions_master.set_tooltip_text(ACTIVATE_ALL_SESSIONS_TOOLTIP)
+        self._sessions_master_handler = self._sessions_master.connect(
+            "toggled", self._on_sessions_master_toggled
+        )
+        self._session_check_column.add_widget(self._sessions_master)
+        titles.pack_start(self._sessions_master, False, False, 0)
+        box.pack_start(titles, False, False, 0)
         self._sessions_list = Gtk.ListBox()
         self._sessions_list.set_selection_mode(Gtk.SelectionMode.NONE)
-        placeholder = Gtk.Label(label="No hay sesiones activas.")
-        placeholder.set_margin_top(12)
-        placeholder.set_margin_bottom(12)
-        placeholder.show()
-        self._sessions_list.set_placeholder(placeholder)
+        darken_list(self._sessions_list)
+        self._session_search_texts: dict[Gtk.ListBoxRow, str] = {}
+        _filter_list(self._sessions_list, self._sessions_search, self._session_search_texts)
+        self._sessions_search.connect(
+            "search-changed", lambda _entry: self._update_sessions_master()
+        )
+        self._sessions_list.set_placeholder(placeholder_label(NO_SESSIONS_TEXT))
         self._sessions_scroller = Gtk.ScrolledWindow()
         self._sessions_scroller.set_shadow_type(Gtk.ShadowType.IN)
-        self._sessions_scroller.set_min_content_height(80)
+        self._sessions_scroller.set_min_content_height(SESSIONS_MIN_ROWS * SESSION_ROW_HEIGHT)
         self._sessions_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         self._sessions_scroller.add(self._sessions_list)
         box.pack_start(self._sessions_scroller, True, True, 0)
+        # Says why "+ Nueva sesión" is disabled; shown under the list only then.
+        self._new_session_hint = Gtk.Label(xalign=0)
+        self._new_session_hint.set_no_show_all(True)
+        box.pack_start(self._new_session_hint, False, False, 0)
         return box
+
+    def _refresh_new_session_button(self) -> None:
+        blocker = new_session_blocker(
+            self._api_running, self._config["api_local"]["salas"], self._capabilities_for
+        )
+        self._new_session_button.set_sensitive(blocker is None)
+        self._new_session_hint.set_visible(blocker is not None)
+        if blocker is not None:
+            color = API_STATE_COLORS["error"]
+            self._new_session_hint.set_markup(f'<span foreground="{color}">{blocker}</span>')
+
+    def _visible_session_ids(self) -> list[str]:
+        query = self._sessions_search.get_text()
+        return [
+            session_id
+            for session_id, (line1, _line2), _paused in self._sessions
+            if text_matches(line1, query)
+        ]
+
+    def _active_session_ids(self) -> frozenset[str]:
+        return frozenset(session_id for session_id, _lines, paused in self._sessions if not paused)
+
+    def _update_sessions_master(self) -> None:
+        visible = self._visible_session_ids()
+        all_ids = [session_id for session_id, _lines, _paused in self._sessions]
+        with self._sessions_master.handler_block(self._sessions_master_handler):
+            self._sessions_master.set_active(
+                all_included(self._active_session_ids(), visible, all_ids)
+            )
+        self._sessions_master.set_sensitive(bool(visible))
+
+    def _on_sessions_master_toggled(self, master: Gtk.CheckButton) -> None:
+        """Activate or pause every session the search shows."""
+        active = self._active_session_ids()
+        all_ids = [session_id for session_id, _lines, _paused in self._sessions]
+        wanted = bulk_include(active, self._visible_session_ids(), all_ids, master.get_active())
+        for session_id in all_ids:
+            if (session_id in wanted) != (session_id in active):
+                self._set_session_paused(session_id, session_id not in wanted)
+
+    def _set_session_paused(self, session_id: str, paused: bool) -> None:
+        # Deferred: the app redraws the list, which must not happen inside the check's own
+        # "toggled" signal.
+        GLib.idle_add(lambda: self._call_optional("on_pause", session_id, paused) and False)
 
     def _call_optional(self, name: str, *args) -> None:
         """Callbacks the app may not provide yet are ignored."""
@@ -729,10 +967,22 @@ class LocalApiWindow(Gtk.Box):
         scroll = adjustment.get_value()
         for child in self._sessions_list.get_children():
             self._sessions_list.remove(child)
-        for session_id, (line1, line2), can_renew in self._sessions:
+        self._session_search_texts.clear()
+        for session_id, (line1, line2), paused in self._sessions:
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            row.set_border_width(6)
+            row.set_border_width(SESSION_ROW_BORDER)
+            active_check = Gtk.CheckButton()
+            active_check.set_active(not paused)
+            active_check.set_valign(Gtk.Align.CENTER)
+            active_check.set_tooltip_text(SESSION_PAUSED_TOOLTIP if paused else SESSION_ACTIVE_TOOLTIP)
+            active_check.connect(
+                "toggled",
+                lambda check, sid=session_id: self._set_session_paused(sid, not check.get_active()),
+            )
+            self._session_check_column.add_widget(active_check)
+            row.pack_start(active_check, False, False, 0)
             texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            texts.set_sensitive(not paused)  # greyed out while paused, like an excluded room
             first = Gtk.Label(label=line1, xalign=0)
             first.set_ellipsize(Pango.EllipsizeMode.END)
             second = Gtk.Label(label=line2, xalign=0)
@@ -741,29 +991,30 @@ class LocalApiWindow(Gtk.Box):
             texts.pack_start(first, False, False, 0)
             texts.pack_start(second, False, False, 0)
             row.pack_start(texts, True, True, 0)
-            copy_button = Gtk.Button(label="Copiar token")
+            copy_button = _icon_button("edit-copy-symbolic", "Copiar token")
+            copy_button.set_valign(Gtk.Align.CENTER)
             copy_button.connect(
                 "clicked",
                 lambda _b, sid=session_id: self._call_optional("on_copy_token", sid),
             )
             row.pack_start(copy_button, False, False, 0)
-            if can_renew:
-                renew_button = Gtk.Button(label="Renovar")
-                renew_button.connect(
-                    "clicked",
-                    lambda _b, sid=session_id: self._call_optional("on_renew", sid),
-                )
-                row.pack_start(renew_button, False, False, 0)
-            revoke_button = Gtk.Button(label="Revocar")
+            manage_button = edit_button("Gestionar")
+            manage_button.set_valign(Gtk.Align.CENTER)
+            manage_button.connect(
+                "clicked", lambda _b, sid=session_id: self._call_optional("on_manage", sid)
+            )
+            row.pack_start(manage_button, False, False, 0)
+            revoke_button = delete_button("Revocar")
+            revoke_button.set_valign(Gtk.Align.CENTER)
             revoke_button.connect(
                 "clicked", lambda _b, sid=session_id: self._callbacks["on_revoke"](sid)
             )
             row.pack_start(revoke_button, False, False, 0)
-            list_row = Gtk.ListBoxRow()
-            list_row.set_activatable(False)
-            list_row.add(row)
+            list_row = unpadded_row(row)
+            self._session_search_texts[list_row] = line1  # client and origin
             self._sessions_list.add(list_row)
         self._sessions_list.show_all()
+        self._update_sessions_master()
         # Rebuilding resets the scroll; put it back once the new rows are allocated.
 
         def restore_scroll() -> bool:

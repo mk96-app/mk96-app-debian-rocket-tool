@@ -56,7 +56,7 @@ class CleanConfirmDialog(Gtk.Dialog):
         """`on_done(decision)` is called exactly once: "CONFIRMED" ("Vaciar sala"),
         "DENIED" (Cancelar, window X or Escape) or "TIMEOUT" (no answer in 60 s).
         "Cancelar" has the default focus so a stray Enter never deletes anything."""
-        super().__init__(title="Confirmar limpieza de sala", modal=False)
+        super().__init__(title="Limpiar sala", modal=False)
         self._on_done = on_done
         self._finished = False
         self._remaining_s = CLEAN_TIMEOUT_S

@@ -12,6 +12,7 @@ expuestas con sus permisos de lectura/publicación. Nunca guarda tokens: de la s
 solo existe en memoria el hash.
 """
 
+import copy
 import os
 import uuid
 
@@ -24,22 +25,23 @@ CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "mk96-app-debian-r
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.yaml")
 
 NO_EXPIRY = 0  # ttl_horas / ttlHours value of a session that never expires
-API_TTL_HOURS_OPTIONS = (1, 4, 8, 24, 168, 720, 2160, 8760, NO_EXPIRY)
+API_TTL_HOURS_OPTIONS = (NO_EXPIRY, 1, 4, 8, 24, 168, 720, 2160, 8760)  # dropdown order
 # What a client may ask in `ttlHours`; no expiry is requested with `noExpiry` instead.
 API_REQUESTABLE_TTL_HOURS = tuple(hours for hours in API_TTL_HOURS_OPTIONS if hours != NO_EXPIRY)
+# Short units: h hours, d days, S weeks, M months (3 M = a quarter), A years.
 _TTL_LABELS = {
-    24: "1 día",
-    168: "1 semana",
-    720: "1 mes",
-    2160: "1 trimestre",
-    8760: "1 año",
+    24: "1 d",
+    168: "1 S",
+    720: "1 M",
+    2160: "3 M",
+    8760: "1 A",
     NO_EXPIRY: "Sin caducidad",
 }
 API_DEFAULT_TTL_HOURS = 8
 
 
 def describe_ttl(hours: int) -> str:
-    """Label of a session duration: `4 h`, `1 semana`, ..., `Sin caducidad`."""
+    """Label of a session duration: `4 h`, `1 d`, `1 S`, `3 M`, `1 A`, ..., `Sin caducidad`."""
     return _TTL_LABELS.get(hours, f"{hours} h")
 
 
@@ -105,24 +107,40 @@ def normalize_rule(raw_rule: dict) -> dict:
 
 
 def normalize_exposure(raw: dict) -> dict:
-    """Sala expuesta por la API local; por defecto sin permisos (solo booleanos reales)."""
+    """Sala expuesta por la API local; por defecto sin permisos (solo booleanos reales) y
+    habilitada (solo un False real la deshabilita: las salas guardadas antes de existir el
+    campo siguen habilitadas)."""
     return {
         "id": raw.get("id") or str(uuid.uuid4()),
         "servidor_id": raw["servidor_id"],
         "room_id": raw["room_id"],
         "room_type": raw.get("room_type") or API_DEFAULT_ROOM_TYPE,
         "nombre": raw.get("nombre", ""),
+        "habilitada": raw.get("habilitada") is not False,
         **{key: raw.get(key) is True for key in API_PERMISSION_KEYS},
     }
 
 
+def api_snapshot(api_local: dict) -> dict:
+    """Copia de `api_local` para la API: en "salas" solo las habilitadas (una sala
+    deshabilitada es invisible para la API) y aparte, en "salas_deshabilitadas", las
+    demás, para rechazar las peticiones sobre ellas."""
+    snapshot = copy.deepcopy(api_local)
+    snapshot["salas"] = [e for e in snapshot["salas"] if e["habilitada"]]
+    snapshot["salas_deshabilitadas"] = [
+        copy.deepcopy(e) for e in api_local["salas"] if not e["habilitada"]
+    ]
+    return snapshot
+
+
+# Template texts have no trailing space: render_prefix always adds one after the prefix.
 BUILTIN_TEMPLATES: tuple[dict, ...] = (
-    {"id": "client-bot", "nombre": "Client", "texto": "🤖 [{cliente}] "},
-    {"id": "bot", "nombre": "Bot", "texto": "🤖 "},
-    {"id": "client", "nombre": "Simple", "texto": "[{cliente}] "},
-    {"id": "client-bold", "nombre": "Negrita", "texto": "*{cliente}:* "},
-    {"id": "auto", "nombre": "Auto", "texto": "⚙️ [{cliente}] "},
-    {"id": "notice", "nombre": "Aviso", "texto": "📢 "},
+    {"id": "client-bot", "nombre": "Client", "texto": "🤖 [{cliente}]"},
+    {"id": "bot", "nombre": "Bot", "texto": "🤖"},
+    {"id": "client", "nombre": "Simple", "texto": "[{cliente}]"},
+    {"id": "client-bold", "nombre": "Negrita", "texto": "*{cliente}:*"},
+    {"id": "auto", "nombre": "Auto", "texto": "⚙️ [{cliente}]"},
+    {"id": "notice", "nombre": "Aviso", "texto": "📢"},
 )
 DEFAULT_TEMPLATE_ID = BUILTIN_TEMPLATES[0]["id"]
 # Ids the built-ins had before they became fixed constants; a saved default using one
@@ -144,7 +162,9 @@ def all_templates(api_local: dict) -> list[dict]:
 
 
 def normalize_template(raw: object) -> dict | None:
-    """Plantilla de prefijo válida, o None si no es un dict con nombre y texto str."""
+    """Plantilla de prefijo válida, o None si no es un dict con nombre y texto str. El
+    texto pierde los espacios finales (los de plantillas guardadas antes de que el espacio
+    tras el prefijo se añadiera siempre)."""
     if not isinstance(raw, dict):
         return None
     nombre, texto = raw.get("nombre"), raw.get("texto")
@@ -153,7 +173,7 @@ def normalize_template(raw: object) -> dict | None:
     template_id = raw.get("id")
     if not isinstance(template_id, str) or not template_id:
         template_id = str(uuid.uuid4())
-    return {"id": template_id, "nombre": nombre, "texto": texto}
+    return {"id": template_id, "nombre": nombre, "texto": texto.rstrip()}
 
 
 def normalize_api_local(raw: dict | None) -> dict:
@@ -301,6 +321,13 @@ def remove_server_exposures(config: dict, servidor_id: str) -> None:
     ]
 
 
+def set_exposure_enabled(config: dict, exposure_id: str, enabled: bool) -> None:
+    """Habilita o deshabilita una sala expuesta sin tocar sus permisos."""
+    exposure = find_exposure(config, exposure_id)
+    if exposure is not None:
+        exposure["habilitada"] = enabled
+
+
 def set_exposure_permissions(config: dict, exposure_id: str, flags: dict[str, bool]) -> None:
     """Set some permission flags of an exposed room (keys from API_PERMISSION_KEYS); the
     flags not given keep their value. Unknown keys or non-bool values raise ValueError
@@ -321,7 +348,7 @@ def find_template(config: dict, template_id: str) -> dict | None:
 
 
 def add_template(config: dict, nombre: str, texto: str) -> dict:
-    template = {"id": str(uuid.uuid4()), "nombre": nombre, "texto": texto}
+    template = {"id": str(uuid.uuid4()), "nombre": nombre, "texto": texto.rstrip()}
     config["api_local"]["plantillas"].append(template)
     return template
 
@@ -332,7 +359,7 @@ def update_template(config: dict, template_id: str, nombre: str, texto: str) -> 
     template = next((t for t in config["api_local"]["plantillas"] if t["id"] == template_id), None)
     if template is not None:
         template["nombre"] = nombre
-        template["texto"] = texto
+        template["texto"] = texto.rstrip()
 
 
 def remove_template(config: dict, template_id: str) -> None:

@@ -328,11 +328,10 @@ def test_normalize_api_local_keeps_valid_ttl(ttl):
 
 
 def test_ttl_options_and_labels():
-    assert API_TTL_HOURS_OPTIONS == (1, 4, 8, 24, 168, 720, 2160, 8760, NO_EXPIRY)
+    assert API_TTL_HOURS_OPTIONS == (NO_EXPIRY, 1, 4, 8, 24, 168, 720, 2160, 8760)
     assert NO_EXPIRY == 0
     assert [describe_ttl(hours) for hours in API_TTL_HOURS_OPTIONS] == [
-        "1 h", "4 h", "8 h", "1 día", "1 semana", "1 mes", "1 trimestre", "1 año",
-        "Sin caducidad",
+        "Sin caducidad", "1 h", "4 h", "8 h", "1 d", "1 S", "1 M", "3 M", "1 A",
     ]
 
 
@@ -406,16 +405,16 @@ def test_normalize_api_local_activa_must_be_boolean_true(value):
 
 
 def test_builtin_templates_always_present_and_first():
-    custom = {"id": "a", "nombre": "Mine", "texto": "m "}
+    custom = {"id": "a", "nombre": "Mine", "texto": "m"}
     for raw in ({}, {"plantillas": [custom]}, {"plantillas": 5}, {"plantillas": []}):
         merged = all_templates(normalize_api_local(raw))
         assert merged[: len(BUILTIN_TEMPLATES)] == [
-            {"id": "client-bot", "nombre": "Client", "texto": "🤖 [{cliente}] "},
-            {"id": "bot", "nombre": "Bot", "texto": "🤖 "},
-            {"id": "client", "nombre": "Simple", "texto": "[{cliente}] "},
-            {"id": "client-bold", "nombre": "Negrita", "texto": "*{cliente}:* "},
-            {"id": "auto", "nombre": "Auto", "texto": "⚙️ [{cliente}] "},
-            {"id": "notice", "nombre": "Aviso", "texto": "📢 "},
+            {"id": "client-bot", "nombre": "Client", "texto": "🤖 [{cliente}]"},
+            {"id": "bot", "nombre": "Bot", "texto": "🤖"},
+            {"id": "client", "nombre": "Simple", "texto": "[{cliente}]"},
+            {"id": "client-bold", "nombre": "Negrita", "texto": "*{cliente}:*"},
+            {"id": "auto", "nombre": "Auto", "texto": "⚙️ [{cliente}]"},
+            {"id": "notice", "nombre": "Aviso", "texto": "📢"},
         ]
     assert all_templates(normalize_api_local({"plantillas": [custom]}))[len(BUILTIN_TEMPLATES):] == [
         custom
@@ -423,7 +422,12 @@ def test_builtin_templates_always_present_and_first():
     assert normalize_api_local({"plantillas": 5})["plantillas"] == []
     # Fresh copies: mutating the merged list never alters the constants.
     all_templates({})[0]["texto"] = "x"
-    assert BUILTIN_TEMPLATES[0]["texto"] == "🤖 [{cliente}] "
+    assert BUILTIN_TEMPLATES[0]["texto"] == "🤖 [{cliente}]"
+
+
+def test_saved_template_loses_its_trailing_space():
+    config = normalize_api_local({"plantillas": [{"id": "a", "nombre": "Mine", "texto": "🤖  "}]})
+    assert config["plantillas"][0]["texto"] == "🤖"
 
 
 def test_missing_default_is_client_bot():
@@ -515,9 +519,10 @@ def test_add_update_remove_template():
     config = default_config()
     template = add_template(config, "Mine", "[{cliente}] ")
     assert find_template(config, template["id"]) == template
+    assert template["texto"] == "[{cliente}]"  # the space after the prefix is always added
     update_template(config, template["id"], "Renamed", "x ")
     assert find_template(config, template["id"])["nombre"] == "Renamed"
-    assert find_template(config, template["id"])["texto"] == "x "
+    assert find_template(config, template["id"])["texto"] == "x"
     set_default_template(config, template["id"])
     assert config["api_local"]["plantilla_defecto"] == template["id"]
     set_default_template(config, None)
@@ -626,3 +631,46 @@ def test_set_exposure_permissions_rejects_unknown_keys_and_non_booleans(flags):
     with pytest.raises(ValueError):
         set_exposure_permissions(config, exposure["id"], flags)
     assert all(exposure[key] is False for key in ("leer", "publicar", *NEW_PERMISSION_KEYS))
+
+
+@pytest.mark.parametrize(
+    "raw_value, expected",
+    [(None, True), (True, True), (False, False), ("no", True), (0, True)],
+)
+def test_normalize_exposure_is_enabled_unless_explicitly_false(raw_value, expected):
+    from mk96_app_debian_rocket_tool.config import normalize_exposure
+
+    raw = {"servidor_id": "s", "room_id": "r"}
+    if raw_value is not None:
+        raw["habilitada"] = raw_value
+    assert normalize_exposure(raw)["habilitada"] is expected
+
+
+def test_set_exposure_enabled_keeps_its_permissions():
+    from mk96_app_debian_rocket_tool.config import (
+        add_exposure,
+        find_exposure,
+        set_exposure_enabled,
+    )
+
+    config = default_config()
+    exposure = add_exposure(config, "s", {"room_id": "r", "nombre": "general"})
+    set_exposure_permissions(config, exposure["id"], {"leer": True})
+    set_exposure_enabled(config, exposure["id"], False)
+    assert find_exposure(config, exposure["id"])["habilitada"] is False
+    assert find_exposure(config, exposure["id"])["leer"] is True
+    set_exposure_enabled(config, exposure["id"], True)
+    assert find_exposure(config, exposure["id"])["habilitada"] is True
+
+
+def test_api_snapshot_hides_disabled_rooms_and_keeps_them_apart():
+    from mk96_app_debian_rocket_tool.config import api_snapshot, normalize_exposure
+
+    enabled = normalize_exposure({"id": "a", "servidor_id": "s", "room_id": "r1"})
+    disabled = normalize_exposure({"id": "b", "servidor_id": "s", "room_id": "r2", "habilitada": False})
+    api_local = normalize_api_local({"salas": [enabled, disabled]})
+    snapshot = api_snapshot(api_local)
+    assert [e["id"] for e in snapshot["salas"]] == ["a"]
+    assert [e["id"] for e in snapshot["salas_deshabilitadas"]] == ["b"]
+    snapshot["salas"][0]["leer"] = True  # a copy: the config is never changed through it
+    assert api_local["salas"][0]["leer"] is False

@@ -126,6 +126,9 @@ class Tray:
         self._on_copy_api_token: Callable[[str], None] | None = None
         self._on_renew_api_session: Callable[[str], None] | None = None
         self._on_new_api_session: Callable[[], None] | None = None
+        # "Herramientas" item that installs the AI skill: (label, sensitive); None until set
+        self._skill_item: tuple[str, bool] | None = None
+        self._on_install_skill: Callable[[], None] | None = None
 
         self._menu = Gtk.Menu()
         self._indicator = AyatanaAppIndicator3.Indicator.new(
@@ -214,6 +217,17 @@ class Tray:
             return
         self._api_rows = list(rows)
         self._api_visible = visible
+        self.rebuild_menu()
+
+    def set_skill_item(
+        self, label: str, sensitive: bool, on_install: Callable[[], None]
+    ) -> None:
+        """Label and state of the "Herramientas" item that installs or updates the AI skill.
+        Called on every scheduler tick, so the menu is only rebuilt when something changed."""
+        self._on_install_skill = on_install
+        if (label, sensitive) == self._skill_item:
+            return
+        self._skill_item = (label, sensitive)
         self.rebuild_menu()
 
     def _build_api_item(self) -> Gtk.MenuItem:
@@ -366,6 +380,11 @@ class Tray:
         tools_submenu.append(
             make_action_item("Carpeta de sonidos", self._on_open_sounds_folder)
         )
+        if self._skill_item is not None:
+            skill_label, skill_sensitive = self._skill_item
+            skill_item = make_action_item(skill_label, lambda: self._on_install_skill())
+            skill_item.set_sensitive(skill_sensitive)
+            tools_submenu.append(skill_item)
         tools_item.set_submenu(tools_submenu)
         self._menu.append(tools_item)
 

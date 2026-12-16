@@ -6,13 +6,19 @@ import pytest
 
 from mk96_app_debian_rocket_tool.local_api_routes import (
     MAX_BODY_BYTES,
+    MODE_PERMANENT,
+    MODE_TEMPORARY,
     ROUTES,
     ApiRequest,
+    AvailableRoom,
     HistoryPage,
     LocalApiRoutes,
+    RoomDecision,
+    RoomRequest,
     RoomUnavailable,
     SessionRequestOptions,
     CleanRequest,
+    available_id,
     decode_page_token,
     encode_page_token,
     parse_clean_body,
@@ -22,12 +28,14 @@ from mk96_app_debian_rocket_tool import local_api_routes
 from mk96_app_debian_rocket_tool.local_api_sessions import (
     PERMISSIONS,
     Grant,
+    IdempotencyStore,
     LoginGuard,
     PostRateLimiter,
     SessionOptions,
     SessionStore,
 )
 from mk96_app_debian_rocket_tool.config import BUILTIN_TEMPLATES, NO_EXPIRY
+from mk96_app_debian_rocket_tool.rc_capabilities import RoomListing
 from mk96_app_debian_rocket_tool.rest_client import RestApiError
 
 START = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
@@ -61,6 +69,9 @@ class FakeRooms:
         self.messages: list[dict] = []
         self.posted: list[tuple[str, str]] = []
         self.history_calls: list[tuple[str, int, str | None]] = []
+        self.history_oldest: list[str | None] = []  # `oldest` of each history call
+        self.posted_threads: list[str | None] = []  # thread id of each post
+        self.on_post = None  # optional hook run inside post (e.g. to send a second request)
         self.edited: list[tuple[str, str, str]] = []
         self.deleted: list[tuple[str, str]] = []
         self.cleaned: list[tuple[str, str, str, bool]] = []
@@ -68,18 +79,22 @@ class FakeRooms:
         # Raw cursor when the raw Rocket.Chat page was full but system messages were dropped.
         self.raw_next_latest: str | None = None
 
-    def history(self, exposure, count, latest):
+    def history(self, exposure, count, latest, oldest=None):
         if self.error:
             raise self.error
         self.history_calls.append((exposure["id"], count, latest))
+        self.history_oldest.append(oldest)
         items = self.messages[:count]
         next_latest = items[-1]["ts"] if len(items) == count else self.raw_next_latest
         return HistoryPage(items=items, next_latest=next_latest)
 
-    def post(self, exposure, text):
+    def post(self, exposure, text, thread_id=None):
+        if self.on_post is not None:
+            self.on_post()
         if self.error:
             raise self.error
         self.posted.append((exposure["id"], text))
+        self.posted_threads.append(thread_id)
         return {"id": "m1", "ts": "2026-11-30T12:00:00.000Z"}
 
     def edit(self, exposure, message_id, text):
@@ -114,12 +129,32 @@ def _exposure(exp_id, leer=True, publicar=True, editar=False, borrar=False, limp
     }
 
 
+ANA = RoomListing("rc-dana", "ana", "Ana López", "d")
+
+
+def _listing(exp_id):
+    return RoomListing(f"rc-{exp_id}", f"room-{exp_id}", None, "c")
+
+
+def _denied(_request):
+    return RoomDecision("DENIED", frozenset(), MODE_TEMPORARY, None, None)
+
+
 class Env:
     def __init__(self, approval=None, confirm=None):
         self.clock = FakeClock()
         self.settings = {"activa": True, "salas": [_exposure("r1"), _exposure("r2")]}
         self.rooms = FakeRooms()
         self.login_guard = LoginGuard(clock=self.clock)
+        self.room_guard = LoginGuard(clock=self.clock)
+        # The owner's rooms on connected servers (from the snapshots).
+        self.available: list[AvailableRoom] = [
+            AvailableRoom("srv1", _listing("r1")),
+            AvailableRoom("srv1", ANA),
+            AvailableRoom("srv1", _listing("r2")),
+        ]
+        self.room_requests: list[RoomRequest] = []
+        self.room_decision = _denied
         self.sessions = SessionStore(clock=self.clock)
         self.approval_calls: list = []
         self.approval = approval or _allow()
@@ -127,22 +162,34 @@ class Env:
         self.confirm = confirm or (lambda _request: "CONFIRMED")
         # What the Rocket.Chat user may do, by exposure id; by default everything.
         self.capabilities: dict[str, frozenset[str]] = {}
+        # Same, by Rocket.Chat room id (for rooms that are not in the config).
+        self.room_capabilities: dict[str, frozenset[str]] = {}
         self.capability_calls: list[str] = []
         self.routes = LocalApiRoutes(
             sessions=self.sessions,
             login_guard=self.login_guard,
             post_limiter=PostRateLimiter(clock=self.clock),
+            idempotency=IdempotencyStore(clock=self.clock),
             get_settings=lambda: self.settings,
             room_service=self.rooms,
             request_approval=self._approve,
             socket_path=SOCKET,
             confirm_clean=self._confirm_clean,
             capabilities_for=self._capabilities_for,
+            request_room=self._decide_room,
+            available_rooms=lambda: list(self.available),
+            room_request_guard=self.room_guard,
         )
 
     def _capabilities_for(self, exposure):
         self.capability_calls.append(exposure["id"])
-        return self.capabilities.get(exposure["id"], frozenset(PERMISSIONS))
+        if exposure["id"] in self.capabilities:
+            return self.capabilities[exposure["id"]]
+        return self.room_capabilities.get(exposure["room_id"], frozenset(PERMISSIONS))
+
+    def _decide_room(self, request):
+        self.room_requests.append(request)
+        return self.room_decision(request)
 
     def _confirm_clean(self, request):
         self.clean_calls.append(request)
@@ -153,11 +200,22 @@ class Env:
         return self.approval(request)
 
     def call(
-        self, method, path, body=None, token=None, raw=None, chain=("curl", "bash"), pid=1, cwd=None
+        self,
+        method,
+        path,
+        body=None,
+        token=None,
+        raw=None,
+        chain=("curl", "bash"),
+        pid=1,
+        cwd=None,
+        idempotency_key=None,
     ):
         headers = {}
         if token is not None:
             headers["authorization"] = f"Bearer {token}"
+        if idempotency_key is not None:
+            headers["idempotency-key"] = idempotency_key
         data = raw if raw is not None else (b"" if body is None else json.dumps(body).encode())
         return self.routes.handle(ApiRequest(method, path, headers, data, list(chain), pid, cwd))
 
@@ -320,13 +378,13 @@ def test_login_locked_429_with_retry_after():
     assert len(env.approval_calls) == 3
 
 
-def test_login_without_exposed_rooms_403_NO_ROOMS_and_guard_free():
+def test_login_without_exposed_rooms_creates_empty_session():
     env = Env()
-    env.settings["salas"] = [_exposure("r1", leer=False, publicar=False)]
-    _assert_problem(env.call("POST", "/v1/sessions", {"clientName": "x"}), 403, "NO_ROOMS")
-    assert env.approval_calls == []
-    env.settings["salas"] = [_exposure("r1")]
-    assert env.call("POST", "/v1/sessions", {"clientName": "x"}).status == 201
+    env.settings["salas"] = []
+    response = env.call("POST", "/v1/sessions", {"clientName": "x"})
+    assert response.status == 201
+    assert response.body["rooms"] == []
+    assert env.approval_calls[0].exposures == []
 
 
 @pytest.mark.parametrize(
@@ -337,15 +395,14 @@ def test_login_without_exposed_rooms_403_NO_ROOMS_and_guard_free():
         {"r3": Grant("r3", frozenset({"READ", "POST"}))},  # not exposed in config
     ],
 )
-def test_login_allowed_without_effective_grants_403_DENIED(grants):
+def test_login_allowed_without_grants_creates_empty_session(grants):
     env = Env(approval=lambda *_: ("ALLOWED", grants, _options()))
-    _assert_problem(env.call("POST", "/v1/sessions", {"clientName": "x"}), 403, "DENIED")
-    assert env.sessions.active() == []
-    # Counted as a refusal: two more refusals lock logins.
-    env.approval = lambda *_: ("DENIED", {}, None)
-    for _ in range(2):
-        env.call("POST", "/v1/sessions", {"clientName": "x"})
-    _assert_problem(env.call("POST", "/v1/sessions", {"clientName": "x"}), 429)
+    response = env.call("POST", "/v1/sessions", {"clientName": "x"})
+    assert response.status == 201
+    assert response.body["rooms"] == []
+    assert len(env.sessions.active()) == 1
+    # Counted as approved: the login guard is free and not counting a refusal.
+    assert env.login_guard.try_begin() == (None, 0)
 
 
 def test_login_api_off_503():
@@ -423,9 +480,12 @@ def test_rooms_lists_only_effective_grants():
             {
                 "roomId": "r1",
                 "name": "room-r1",
+                "displayName": None,
                 "type": "c",
                 "server": "srv1",
                 "permissions": ["READ"],
+                "configured": True,
+                "temporaryPermissions": [],
             }
         ]
     }
@@ -581,6 +641,7 @@ def test_post_prepends_prefix_and_allows_broadcast_mentions():
         "id": "m1",
         "ts": "2026-11-30T12:00:00.000Z",
         "text": "🤖 [claude-code] @all PR #42",
+        "threadId": None,
     }
 
 
@@ -1229,10 +1290,851 @@ def test_login_room_with_nothing_available_is_not_offered():
     assert [e["id"] for e in env.approval_calls[0].exposures] == ["r2"]
 
 
-def test_login_approved_only_with_unavailable_permissions_is_denied():
+def test_login_approved_only_with_unavailable_permissions_creates_empty_session():
     grants = {"r1": Grant("r1", frozenset({"CLEAN"}))}
     env = Env(approval=lambda *_: ("ALLOWED", grants, _options()))
     env.settings["salas"] = [_exposure("r1", limpiar=True)]
     env.capabilities["r1"] = READ_POST
-    _assert_problem(env.call("POST", "/v1/sessions", {"clientName": "x"}), 403, code="DENIED")
+    response = env.call("POST", "/v1/sessions", {"clientName": "x"})
+    assert response.status == 201
+    assert response.body["rooms"] == []
+
+
+# --- history since ----------------------------------------------------------------
+
+
+def test_history_since_asks_only_for_newer_messages():
+    env = Env()
+    token = env.login()
+    response = env.call(
+        "GET", "/v1/rooms/r1/messages?since=2026-11-30T11:30:00Z", token=token
+    )
+    assert response.status == 200
+    assert env.rooms.history_oldest[-1] == "2026-11-30T11:30:00.000Z"
+
+
+def test_history_without_since_has_no_lower_bound():
+    env = Env()
+    token = env.login()
+    env.call("GET", "/v1/rooms/r1/messages", token=token)
+    assert env.rooms.history_oldest[-1] is None
+
+
+def test_history_since_with_offset_is_converted_to_utc():
+    env = Env()
+    token = env.login()
+    env.call("GET", "/v1/rooms/r1/messages?since=2026-11-30T13:00:00%2B01:00", token=token)
+    assert env.rooms.history_oldest[-1] == "2026-11-30T12:00:00.000Z"
+
+
+def test_history_since_kept_while_following_page_token():
+    env = Env()
+    token = env.login()
+    page_token = encode_page_token("2026-11-30T11:50:00.000Z")
+    env.call(
+        "GET",
+        f"/v1/rooms/r1/messages?since=2026-11-30T11:30:00Z&pageToken={page_token}",
+        token=token,
+    )
+    assert env.rooms.history_calls[-1] == ("r1", 100, "2026-11-30T11:50:00.000Z")
+    assert env.rooms.history_oldest[-1] == "2026-11-30T11:30:00.000Z"
+
+
+@pytest.mark.parametrize("since", ["2026-11-30T11:30:00", "yesterday", "", "2026-13-01T00:00:00Z"])
+def test_history_bad_since_400(since):
+    env = Env()
+    token = env.login()
+    response = env.call("GET", f"/v1/rooms/r1/messages?since={since}", token=token)
+    _assert_problem(response, 400)
+    assert env.rooms.history_calls == []
+
+
+# --- post in a thread ---------------------------------------------------------------
+
+
+def test_post_in_thread_passes_thread_id_and_reports_it():
+    env = Env()
+    token = env.login()
+    response = env.call(
+        "POST", "/v1/rooms/r1/messages", {"text": "reply", "threadId": "t-42"}, token=token
+    )
+    assert response.status == 201
+    assert env.rooms.posted_threads == ["t-42"]
+    assert response.body["threadId"] == "t-42"
+
+
+def test_post_without_thread_goes_to_the_room():
+    env = Env()
+    token = env.login()
+    env.call("POST", "/v1/rooms/r1/messages", {"text": "hi"}, token=token)
+    assert env.rooms.posted_threads == [None]
+
+
+@pytest.mark.parametrize("thread_id", ["", "   ", 5, None, ["t1"]])
+def test_post_bad_thread_id_400(thread_id):
+    env = Env()
+    token = env.login()
+    response = env.call(
+        "POST", "/v1/rooms/r1/messages", {"text": "hi", "threadId": thread_id}, token=token
+    )
+    _assert_problem(response, 400)
+    assert response.body["errors"][0]["field"] == "threadId"
+    assert env.rooms.posted == []
+
+
+# --- idempotent posts ---------------------------------------------------------------
+
+
+def _post(env, token, text="hi", key="k-1", room="r1"):
+    return env.call(
+        "POST", f"/v1/rooms/{room}/messages", {"text": text}, token=token, idempotency_key=key
+    )
+
+
+def test_post_retry_with_same_key_replays_without_posting_again():
+    env = Env()
+    token = env.login()
+    first = _post(env, token)
+    second = _post(env, token)
+    assert first.status == second.status == 201
+    assert second.body == first.body
+    assert len(env.rooms.posted) == 1
+
+
+def test_post_same_key_with_other_body_422():
+    env = Env()
+    token = env.login()
+    _post(env, token, text="hi")
+    response = _post(env, token, text="other")
+    _assert_problem(response, 422)
+    assert len(env.rooms.posted) == 1
+
+
+def test_post_same_key_in_other_room_422():
+    both = {r: Grant(r, frozenset({"READ", "POST"})) for r in ("r1", "r2")}
+    env = Env(approval=lambda _request: ("ALLOWED", both, _options()))
+    token = env.login()
+    _post(env, token, room="r1")
+    response = _post(env, token, room="r2")
+    _assert_problem(response, 422)
+    assert len(env.rooms.posted) == 1
+
+
+def test_post_same_key_while_first_in_flight_409():
+    env = Env()
+    token = env.login()
+    inner = []
+    env.rooms.on_post = lambda: inner.append(_post(env, token)) if not inner else None
+    first = _post(env, token)
+    assert first.status == 201
+    _assert_problem(inner[0], 409)
+    assert len(env.rooms.posted) == 1
+
+
+def test_post_failed_attempt_is_not_remembered():
+    env = Env()
+    token = env.login()
+    env.rooms.error = RoomUnavailable("down")
+    _assert_problem(_post(env, token), 503)
+    env.rooms.error = None
+    assert _post(env, token).status == 201
+    assert len(env.rooms.posted) == 1
+
+
+def test_post_key_is_per_session():
+    env = Env()
+    first_token = env.login("one")
+    second_token = env.login("two")
+    _post(env, first_token)
+    assert _post(env, second_token).status == 201
+    assert len(env.rooms.posted) == 2
+
+
+def test_post_key_forgotten_after_one_hour():
+    env = Env()
+    token = env.login()
+    _post(env, token)
+    env.clock.advance(minutes=61)
+    assert _post(env, token).status == 201
+    assert len(env.rooms.posted) == 2
+
+
+def test_post_replay_does_not_count_in_rate_limit():
+    env = Env()
+    token = env.login()
+    for _ in range(119):
+        env.call("POST", "/v1/rooms/r1/messages", {"text": "x"}, token=token)
+    assert _post(env, token).status == 201  # the 120th action
+    assert _post(env, token).status == 201  # replay, not limited
+    assert len(env.rooms.posted) == 120
+
+
+@pytest.mark.parametrize("key", ["", "has space", "a" * 129, "ñ"])
+def test_post_bad_idempotency_key_400(key):
+    env = Env()
+    token = env.login()
+    _assert_problem(_post(env, token, key=key), 400)
+    assert env.rooms.posted == []
+
+
+def test_root_documents_since_thread_and_idempotency():
+    text = json.dumps(Env().call("GET", "/v1").body)
+    assert "since" in text and "threadId" in text and "Idempotency-Key" in text
+    assert Env().call("GET", "/v1").body["limits"]["idempotencyKeyTtlSeconds"] == 3600
+
+
+# --- room requests ----------------------------------------------------------------------
+
+REQUESTS = "/v1/rooms/requests"
+ANA_ID = available_id("srv1", "rc-dana")
+
+
+def _temporary(permissions, hours=1):
+    def decide(_request):
+        expires_at = None if hours is None else START + timedelta(hours=hours)
+        return RoomDecision("ALLOWED", frozenset(permissions), MODE_TEMPORARY, expires_at, None)
+
+    return decide
+
+
+def _only_r1():
+    return lambda *_: ("ALLOWED", {"r1": GRANTS["r1"]}, _options())
+
+
+def _room(response_or_items, room_id):
+    items = response_or_items
+    return next(item for item in items if item["roomId"] == room_id)
+
+
+def test_available_id_is_stable_opaque_hash():
+    assert available_id("srv1", "rc-dana") == available_id("srv1", "rc-dana")
+    assert available_id("srv1", "rc-dana") != available_id("srv2", "rc-dana")
+    assert len(ANA_ID) == 16 and "rc-dana" not in ANA_ID
+
+
+def test_available_lists_rooms_the_session_cannot_use():
+    env = Env(approval=_only_r1())
+    token = env.login()
+    response = env.call("GET", "/v1/rooms/available", token=token)
+    assert response.status == 200
+    assert response.body == {
+        "items": [
+            {
+                "availableId": ANA_ID,
+                "name": "ana",
+                "displayName": "Ana López",
+                "type": "d",
+                "server": "srv1",
+                "exposed": False,
+            },
+            {
+                "availableId": available_id("srv1", "rc-r2"),
+                "name": "room-r2",
+                "displayName": None,
+                "type": "c",
+                "server": "srv1",
+                "exposed": True,
+            },
+        ]
+    }
+
+
+def test_available_needs_token_and_only_get():
+    env = Env()
+    _assert_problem(env.call("GET", "/v1/rooms/available"), 401)
+    response = env.call("POST", "/v1/rooms/available", token=env.login())
+    _assert_problem(response, 405)
+    assert response.headers["allow"] == "GET"
+
+
+def test_request_already_held_permissions_200_without_popup():
+    env = Env()
+    token = env.login()
+    response = env.call("POST", REQUESTS, {"roomId": "r1", "permissions": ["READ"]}, token=token)
+    assert response.status == 200
+    assert response.body["roomId"] == "r1" and response.body["permissions"] == ["READ", "POST"]
+    available = env.call(
+        "POST", REQUESTS, {"availableId": available_id("srv1", "rc-r1"), "permissions": ["POST"]},
+        token=token,
+    )
+    assert available.status == 200 and available.body["roomId"] == "r1"
+    assert env.room_requests == []
+    assert env.room_guard.try_begin() == (None, 0)  # guard untouched
+
+
+def test_request_unconfigured_room_temporary_creates_session_room():
+    env = Env()
+    token = env.login()
+    env.room_decision = _temporary({"POST"})
+    body = {"availableId": ANA_ID, "permissions": ["POST"], "reason": "  send the PR link  "}
+    response = env.call("POST", REQUESTS, body, token=token, pid=77, cwd="/home/u/p")
+    assert response.status == 201, response.body
+    room = response.body
+    assert room["roomId"] not in {"r1", "r2", "rc-dana", ANA_ID}
+    assert (room["name"], room["type"], room["server"]) == ("ana", "d", "srv1")
+    assert room["permissions"] == ["POST"] and room["configured"] is False
+    assert room["temporaryPermissions"] == [
+        {"permission": "POST", "expiresAt": "2026-11-30T13:00:00Z"}
+    ]
+    request = env.room_requests[0]
+    # The popup shows who logged in, not the process that sent this request.
+    assert (request.client_name, request.pid, request.cwd) == ("claude-code", 1, None)
+    assert (request.servidor_id, request.room_id, request.room_name) == ("srv1", "rc-dana", "ana")
+    assert (request.display_name, request.room_type) == ("Ana López", "d")
+    assert request.configured is False
+    assert request.permissions == {"POST"} and request.missing_in_config == {"POST"}
+    assert request.allow_permanent is True and request.reason == "send the PR link"
+    assert request.session_expires_at == START + timedelta(hours=8)
+    listed = env.call("GET", "/v1/rooms", token=token).body["items"]
+    assert _room(listed, room["roomId"]) == room
+    post = env.call("POST", f"/v1/rooms/{room['roomId']}/messages", {"text": "hi"}, token=token)
+    assert post.status == 201
+    assert env.rooms.posted[-1][0] == room["roomId"]
+    assert env.call("GET", "/v1/rooms/available", token=token).body["items"] == []
+    env.clock.advance(minutes=61)
+    gone = env.call("POST", f"/v1/rooms/{room['roomId']}/messages", {"text": "hi"}, token=token)
+    _assert_problem(gone, 404)
+    rooms = env.call("GET", "/v1/rooms", token=token).body["items"]
+    assert room["roomId"] not in {r["roomId"] for r in rooms}
+
+
+def test_request_carries_the_session_origin():
+    env = Env()
+    env.call("POST", "/v1/sessions", {"clientName": "x"}, pid=4242, cwd="/home/u/proj",
+             chain=["node (claude)", "bash"])
+    token = env.sessions.token_for(env.sessions.active()[0].session_id)
+    env.call("POST", REQUESTS, {"availableId": ANA_ID, "permissions": ["READ"]}, token=token)
+    request = env.room_requests[0]
+    assert (request.program, request.cwd, request.pid) == ("Claude Code", "/home/u/proj", 4242)
+    assert request.reason is None
+
+
+def test_request_configured_room_missing_in_config_offers_permanent():
+    env = Env()
+    env.settings["salas"][1] = _exposure("r2", publicar=False)
+    token = env.login()
+    response = env.call(
+        "POST", REQUESTS, {"roomId": "r2", "permissions": ["READ", "POST"]}, token=token
+    )
+    _assert_problem(response, 403, "DENIED")
+    request = env.room_requests[0]
+    assert request.configured is True and request.room_id == "rc-r2"
+    assert request.permissions == {"READ", "POST"}
+    assert request.missing_in_config == {"POST"} and request.allow_permanent is True
+
+
+def test_request_configured_room_only_session_lacks_offers_temporary_only():
+    env = Env()
+    token = env.login()  # r2: config allows READ and POST, session has READ
+    env.call("POST", REQUESTS, {"roomId": "r2", "permissions": ["POST"]}, token=token)
+    request = env.room_requests[0]
+    assert request.configured is True and request.missing_in_config == frozenset()
+    assert request.allow_permanent is False
+
+
+def test_request_permanent_adds_grant_on_returned_exposure():
+    env = Env()
+    env.settings["salas"][1] = _exposure("r2", publicar=False)
+    token = env.login()
+
+    def decide(_request):
+        env.settings["salas"][1]["publicar"] = True  # what the app does on "Permanente"
+        return RoomDecision("ALLOWED", frozenset({"POST"}), MODE_PERMANENT, None, "r2")
+
+    env.room_decision = decide
+    response = env.call("POST", REQUESTS, {"roomId": "r2", "permissions": ["POST"]}, token=token)
+    assert response.status == 201, response.body
+    assert response.body["roomId"] == "r2" and response.body["configured"] is True
+    assert response.body["permissions"] == ["READ", "POST"]
+    assert response.body["temporaryPermissions"] == []
+    post = env.call("POST", "/v1/rooms/r2/messages", {"text": "hi"}, token=token)
+    assert post.status == 201
+    env.clock.advance(hours=7)  # a permanent grant lasts as long as the session
+    assert env.call("POST", "/v1/rooms/r2/messages", {"text": "x"}, token=token).status == 201
+
+
+def test_request_permanent_on_unconfigured_room_uses_new_exposure():
+    env = Env()
+    token = env.login()
+
+    def decide(_request):
+        env.settings["salas"].append(
+            {**_exposure("r3", publicar=False), "room_id": "rc-dana", "nombre": "ana"}
+        )
+        return RoomDecision("ALLOWED", frozenset({"READ"}), MODE_PERMANENT, None, "r3")
+
+    env.room_decision = decide
+    response = env.call("POST", REQUESTS, {"availableId": ANA_ID, "permissions": ["READ"]},
+                        token=token)
+    assert response.status == 201, response.body
+    assert response.body["roomId"] == "r3" and response.body["configured"] is True
+    assert env.call("GET", "/v1/rooms/r3/messages", token=token).status == 200
+
+
+def test_request_permanent_on_own_room_moves_its_temporary_grants():
+    env = Env()
+    token = env.login()
+    env.room_decision = _temporary({"POST"})
+    own_id = env.call(
+        "POST", REQUESTS, {"availableId": ANA_ID, "permissions": ["POST"]}, token=token
+    ).body["roomId"]
+
+    def decide(request):
+        assert request.room_id == "rc-dana" and request.configured is False
+        env.settings["salas"].append(
+            {**_exposure("r3", publicar=False), "room_id": "rc-dana", "nombre": "ana"}
+        )
+        return RoomDecision("ALLOWED", frozenset({"READ"}), MODE_PERMANENT, None, "r3")
+
+    env.room_decision = decide
+    response = env.call("POST", REQUESTS, {"roomId": own_id, "permissions": ["READ"]}, token=token)
+    assert response.status == 201, response.body
+    assert response.body["roomId"] == "r3"
+    assert response.body["permissions"] == ["READ", "POST"]
+    assert response.body["temporaryPermissions"] == [
+        {"permission": "POST", "expiresAt": "2026-11-30T13:00:00Z"}
+    ]
+    rooms = [r["roomId"] for r in env.call("GET", "/v1/rooms", token=token).body["items"]]
+    assert rooms == ["r1", "r2", "r3"]
+    _assert_problem(env.call("GET", f"/v1/rooms/{own_id}/messages", token=token), 404)
+
+
+def test_request_permanent_not_offered_or_on_another_room_is_500_and_grants_nothing():
+    env = Env()
+    token = env.login()
+    env.room_decision = lambda _r: RoomDecision(
+        "ALLOWED", frozenset({"POST"}), MODE_PERMANENT, None, "r2"
+    )
+    # r2's config already allows POST: only temporary was offered.
+    _assert_problem(env.call("POST", REQUESTS, {"roomId": "r2", "permissions": ["POST"]},
+                             token=token), 500)
+    # Unconfigured room, but the returned exposure is another room.
+    _assert_problem(env.call("POST", REQUESTS, {"availableId": ANA_ID, "permissions": ["POST"]},
+                             token=token), 500)
+    session = env.sessions.active()[0]
+    assert session.grants["r2"].permissions == {"READ"} and session.temporary == []
+
+
+def test_request_temporary_on_configured_room_keeps_same_room_id():
+    env = Env()
+    token = env.login()
+    env.room_decision = _temporary({"POST"}, hours=4)
+    response = env.call("POST", REQUESTS, {"roomId": "r2", "permissions": ["POST"]}, token=token)
+    assert response.status == 201
+    assert response.body["roomId"] == "r2" and response.body["configured"] is True
+    assert response.body["permissions"] == ["READ", "POST"]
+    assert response.body["temporaryPermissions"] == [
+        {"permission": "POST", "expiresAt": "2026-11-30T16:00:00Z"}
+    ]
+    rooms = [r["roomId"] for r in env.call("GET", "/v1/rooms", token=token).body["items"]]
+    assert rooms == ["r1", "r2"]
+    assert env.call("POST", "/v1/rooms/r2/messages", {"text": "x"}, token=token).status == 201
+    env.clock.advance(hours=4, minutes=1)
+    _assert_problem(env.call("POST", "/v1/rooms/r2/messages", {"text": "x"}, token=token), 403)
+    assert env.call("GET", "/v1/rooms/r2/messages", token=token).status == 200
+
+
+def test_temporary_grant_exceeds_config_flags_but_not_capabilities():
+    env = Env()
+    token = env.login()
+    env.room_decision = _temporary({"EDIT"})
+    response = env.call("POST", REQUESTS, {"roomId": "r2", "permissions": ["EDIT"]}, token=token)
+    assert response.status == 201 and response.body["permissions"] == ["READ", "EDIT"]
+    env.capabilities["r2"] = frozenset({"READ", "POST"})
+    room = _room(env.call("GET", "/v1/rooms", token=token).body["items"], "r2")
+    assert room["permissions"] == ["READ"] and room["temporaryPermissions"] == []
+    _assert_problem(
+        env.call("PATCH", "/v1/rooms/r2/messages/m1", {"text": "x"}, token=token), 403
+    )
+
+
+@pytest.mark.parametrize(
+    "hours, expected",
+    [(24, "2026-11-30T20:00:00Z"), (None, "2026-11-30T20:00:00Z"), (4, "2026-11-30T16:00:00Z")],
+)
+def test_request_temporary_never_outlives_the_session(hours, expected):
+    env = Env()
+    token = env.login()  # session ends at 20:00
+    env.room_decision = _temporary({"POST"}, hours=hours)
+    response = env.call("POST", REQUESTS, {"availableId": ANA_ID, "permissions": ["POST"]},
+                        token=token)
+    assert response.body["temporaryPermissions"][0]["expiresAt"] == expected
+
+
+def test_request_until_session_end_on_never_expiring_session_has_no_expiry():
+    env = Env(approval=_allow(_options(ttl_hours=NO_EXPIRY)))
+    token = env.login()
+    env.room_decision = _temporary({"POST"}, hours=None)
+    response = env.call("POST", REQUESTS, {"availableId": ANA_ID, "permissions": ["POST"]},
+                        token=token)
+    assert response.body["temporaryPermissions"] == [{"permission": "POST", "expiresAt": None}]
+
+
+def test_request_denied_403_DENIED_timeout_403_TIMEOUT_and_lockout_429_after_three():
+    env = Env()
+    token = env.login()
+    body = {"availableId": ANA_ID, "permissions": ["POST"]}
+    outcomes = [
+        (_denied, "DENIED"),
+        (lambda _r: RoomDecision("TIMEOUT", frozenset(), MODE_TEMPORARY, None, None), "TIMEOUT"),
+        (_temporary(set()), "DENIED"),  # allowed with every box unticked
+    ]
+    for decide, code in outcomes:
+        env.room_decision = decide
+        _assert_problem(env.call("POST", REQUESTS, body, token=token), 403, code)
+    locked = env.call("POST", REQUESTS, body, token=token)
+    _assert_problem(locked, 429)
+    assert locked.headers["retry-after"] == "600"
+    assert len(env.room_requests) == 3
+    assert env.sessions.active()[0].temporary == []
+    # A locked room request does not block logins.
+    assert env.call("POST", "/v1/sessions", {"clientName": "other"}).status == 201
+
+
+def test_request_pending_409():
+    env = Env()
+    token = env.login()
+    env.room_guard.try_begin()  # another request waiting for the popup
+    response = env.call("POST", REQUESTS, {"availableId": ANA_ID, "permissions": ["POST"]},
+                        token=token)
+    _assert_problem(response, 409)
+    assert env.room_requests == []
+    assert env.call("POST", "/v1/sessions", {"clientName": "other"}).status == 201
+
+
+def test_request_guard_released_when_popup_raises():
+    def boom(_request):
+        raise RuntimeError("dialog failed")
+
+    env = Env()
+    token = env.login()
+    env.room_decision = boom
+    body = {"availableId": ANA_ID, "permissions": ["POST"]}
+    _assert_problem(env.call("POST", REQUESTS, body, token=token), 500)
+    env.room_decision = _denied
+    _assert_problem(env.call("POST", REQUESTS, body, token=token), 403, "DENIED")
+
+
+def test_request_permission_user_lacks_403_without_popup():
+    env = Env()
+    token = env.login()
+    env.capabilities["r2"] = frozenset({"READ", "POST"})
+    response = env.call("POST", REQUESTS, {"roomId": "r2", "permissions": ["CLEAN"]}, token=token)
+    _assert_problem(response, 403)
+    env.room_capabilities["rc-dana"] = frozenset({"READ"})
+    response = env.call(
+        "POST", REQUESTS, {"availableId": ANA_ID, "permissions": ["READ", "POST"]}, token=token
+    )
+    _assert_problem(response, 403)
+    assert env.room_requests == []
+
+
+def test_request_capability_lost_during_popup_grants_nothing():
+    env = Env()
+    token = env.login()
+
+    def decide(request):
+        env.room_capabilities["rc-dana"] = frozenset({"READ"})
+        return _temporary({"POST"})(request)
+
+    env.room_decision = decide
+    response = env.call("POST", REQUESTS, {"availableId": ANA_ID, "permissions": ["POST"]},
+                        token=token)
+    _assert_problem(response, 403, "DENIED")
+    assert env.sessions.active()[0].temporary == []
+
+
+@pytest.mark.parametrize(
+    "body, field",
+    [
+        ({"roomId": "r2", "availableId": ANA_ID, "permissions": ["POST"]}, "roomId"),
+        ({"permissions": ["POST"]}, "roomId"),
+        ({"roomId": 5, "permissions": ["POST"]}, "roomId"),
+        ({"availableId": "", "permissions": ["POST"]}, "availableId"),
+        ({"roomId": "r2"}, "permissions"),
+        ({"roomId": "r2", "permissions": []}, "permissions"),
+        ({"roomId": "r2", "permissions": ["FLY"]}, "permissions"),
+        ({"roomId": "r2", "permissions": "POST"}, "permissions"),
+        ({"roomId": "r2", "permissions": ["POST"], "reason": "x" * 201}, "reason"),
+        ({"roomId": "r2", "permissions": ["POST"], "reason": 5}, "reason"),
+        ({"roomId": "r2", "permissions": ["POST"], "reason": None}, "reason"),
+    ],
+)
+def test_request_bad_body_400(body, field):
+    env = Env()
+    token = env.login()
+    response = env.call("POST", REQUESTS, body, token=token)
+    _assert_problem(response, 400)
+    assert response.body["errors"][0]["field"] == field
+    assert env.room_requests == []
+
+
+def test_request_reason_of_200_chars_after_strip_is_accepted():
+    env = Env()
+    token = env.login()
+    body = {"availableId": ANA_ID, "permissions": ["POST"], "reason": " " + "x" * 200 + " "}
+    _assert_problem(env.call("POST", REQUESTS, body, token=token), 403, "DENIED")
+    assert env.room_requests[0].reason == "x" * 200
+    body["reason"] = "   "
+    env.call("POST", REQUESTS, body, token=token)
+    assert env.room_requests[1].reason is None
+
+
+def test_request_unknown_ids_404():
+    env = Env(approval=_only_r1())
+    token = env.login()
+    for body in (
+        {"roomId": "nope", "permissions": ["POST"]},
+        {"availableId": "0123456789abcdef", "permissions": ["POST"]},
+        # A configured room the session does not see is requested by availableId.
+        {"roomId": "r2", "permissions": ["POST"]},
+    ):
+        _assert_problem(env.call("POST", REQUESTS, body, token=token), 404)
+    assert env.room_requests == []
+
+
+def test_request_session_revoked_during_popup_401():
+    env = Env()
+    token = env.login()
+
+    def decide(request):
+        env.sessions.revoke_all()
+        return _temporary({"POST"})(request)
+
+    env.room_decision = decide
+    response = env.call("POST", REQUESTS, {"availableId": ANA_ID, "permissions": ["POST"]},
+                        token=token)
+    _assert_problem(response, 401)
+
+
+def test_request_needs_token():
+    env = Env()
+    _assert_problem(env.call("POST", REQUESTS, {"availableId": ANA_ID, "permissions": ["POST"]}),
+                    401)
+
+
+def test_temporary_grant_on_removed_exposure_404():
+    env = Env()
+    token = env.login()
+    env.room_decision = _temporary({"POST"})
+    assert env.call("POST", REQUESTS, {"roomId": "r2", "permissions": ["POST"]},
+                    token=token).status == 201
+    env.settings["salas"] = [_exposure("r1")]
+    _assert_problem(env.call("POST", "/v1/rooms/r2/messages", {"text": "x"}, token=token), 404)
+    rooms = [r["roomId"] for r in env.call("GET", "/v1/rooms", token=token).body["items"]]
+    assert rooms == ["r1"]
+
+
+def test_two_sessions_temporary_same_room_get_separate_room_ids():
+    env = Env()
+    first, second = env.login("a"), env.login("b")
+    env.room_decision = _temporary({"POST"})
+    body = {"availableId": ANA_ID, "permissions": ["POST"]}
+    first_room = env.call("POST", REQUESTS, body, token=first).body["roomId"]
+    second_room = env.call("POST", REQUESTS, body, token=second).body["roomId"]
+    assert first_room != second_room
+    other = env.call("POST", f"/v1/rooms/{second_room}/messages", {"text": "x"}, token=first)
+    _assert_problem(other, 404)
+
+
+def test_request_log_never_contains_reason(caplog):
+    env = Env()
+    token = env.login()
+    env.room_decision = _temporary({"POST"})
+    body = {"availableId": ANA_ID, "permissions": ["POST"], "reason": "secret-plan-42"}
+    with caplog.at_level("DEBUG"):
+        assert env.call("POST", REQUESTS, body, token=token).status == 201
+    assert "secret-plan-42" not in caplog.text
+    assert "got ['POST'] on room" in caplog.text
+
+
+def test_root_documents_room_requests():
+    body = Env().call("GET", "/v1").body
+    listed = {(r["method"], r["path"]) for r in body["routes"]}
+    assert {("GET", "/v1/rooms/available"), ("POST", "/v1/rooms/requests")} <= listed
+    text = json.dumps(body)
+    assert "/v1/rooms/available" in text and "/v1/rooms/requests" in text
+    assert "temporaryPermissions" in text and "configured" in text and "15 min" in text
+
+
+def _add_ana_to_config(env, exposure_id="r3"):
+    """What the owner's tab (or another session's permanent request) does."""
+    env.settings["salas"].append(
+        {**_exposure(exposure_id, publicar=False), "room_id": "rc-dana", "nombre": "ana"}
+    )
+
+
+def _own_ana_room(env, token):
+    env.room_decision = _temporary({"POST"})
+    body = {"availableId": ANA_ID, "permissions": ["POST"]}
+    return env.call("POST", REQUESTS, body, token=token).body["roomId"]
+
+
+def test_own_room_added_to_config_is_listed_once_with_its_temporary_grants():
+    env = Env()
+    token = env.login()
+    own_id = _own_ana_room(env, token)
+    _add_ana_to_config(env)
+    rooms = env.call("GET", "/v1/rooms", token=token).body["items"]
+    assert [r["roomId"] for r in rooms] == ["r1", "r2", "r3"]
+    ana = _room(rooms, "r3")
+    assert ana["configured"] is True and ana["permissions"] == ["POST"]
+    assert ana["temporaryPermissions"] == [
+        {"permission": "POST", "expiresAt": "2026-11-30T13:00:00Z"}
+    ]
+    assert env.call("POST", "/v1/rooms/r3/messages", {"text": "x"}, token=token).status == 201
+    _assert_problem(env.call("POST", f"/v1/rooms/{own_id}/messages", {"text": "x"},
+                             token=token), 404)
+    assert env.sessions.active()[0].own_exposures == {}
+
+
+def test_request_by_available_id_after_own_room_was_configured_targets_config():
+    env = Env()
+    token = env.login()
+    own_id = _own_ana_room(env, token)
+    _add_ana_to_config(env)
+    env.room_decision = _temporary({"READ"})
+    body = {"availableId": ANA_ID, "permissions": ["READ"]}
+    response = env.call("POST", REQUESTS, body, token=token)
+    assert response.status == 201, response.body
+    assert response.body["roomId"] == "r3" and response.body["configured"] is True
+    assert response.body["permissions"] == ["READ", "POST"]
+    request = env.room_requests[-1]
+    assert request.configured is True and request.room_id == "rc-dana"
+    rooms = [r["roomId"] for r in env.call("GET", "/v1/rooms", token=token).body["items"]]
+    assert rooms == ["r1", "r2", "r3"] and own_id not in rooms
+
+
+def test_request_by_own_room_id_after_it_was_configured_is_a_configured_request():
+    env = Env()
+    token = env.login()
+    own_id = _own_ana_room(env, token)
+    _add_ana_to_config(env)  # leer on, publicar off
+    env.room_decision = _denied
+    env.call("POST", REQUESTS, {"roomId": own_id, "permissions": ["READ"]}, token=token)
+    request = env.room_requests[-1]
+    assert request.configured is True and request.room_id == "rc-dana"
+    assert request.missing_in_config == frozenset() and request.allow_permanent is False
+
+
+def test_room_configured_while_temporary_popup_open_gets_grant_on_config_exposure():
+    env = Env()
+    token = env.login()
+
+    def decide(request):
+        _add_ana_to_config(env)
+        return _temporary({"POST"})(request)
+
+    env.room_decision = decide
+    body = {"availableId": ANA_ID, "permissions": ["POST"]}
+    response = env.call("POST", REQUESTS, body, token=token)
+    assert response.status == 201, response.body
+    assert response.body["roomId"] == "r3" and response.body["configured"] is True
+    assert env.sessions.active()[0].own_exposures == {}
+
+
+def test_room_items_carry_display_name_from_the_listings():
+    env = Env()
+    env.available[0] = AvailableRoom("srv1", RoomListing("rc-r1", "room-r1", "Sala uno", "c"))
+    env.available.pop()  # r2 is no longer in the owner's listings
+    token = env.login()
+    rooms = env.call("GET", "/v1/rooms", token=token).body["items"]
+    assert _room(rooms, "r1")["displayName"] == "Sala uno"
+    assert _room(rooms, "r2")["displayName"] is None
+    env.room_decision = _temporary({"POST"})
+    body = {"availableId": ANA_ID, "permissions": ["POST"]}
+    created = env.call("POST", REQUESTS, body, token=token).body
+    assert created["name"] == "ana" and created["displayName"] == "Ana López"
+    rooms = env.call("GET", "/v1/rooms", token=token).body["items"]
+    assert _room(rooms, created["roomId"])["displayName"] == "Ana López"
+
+
+def test_room_display_name_matches_server_and_room_id():
+    env = Env()
+    env.available = [AvailableRoom("srv2", RoomListing("rc-r1", "room-r1", "Otra", "c"))]
+    token = env.login()
+    rooms = env.call("GET", "/v1/rooms", token=token).body["items"]
+    assert _room(rooms, "r1")["displayName"] is None
+
+
+def test_root_documents_room_display_name():
+    rooms_route = next(
+        r for r in Env().call("GET", "/v1").body["routes"] if r["path"] == "/v1/rooms"
+    )
+    assert "displayName" in json.dumps(rooms_route)
+
+
+def test_temporary_request_reuses_an_own_copy_stored_while_the_popup_was_open():
+    """Two requests for the same unconfigured room: the second computed its target before
+    the first stored its own copy, so it must not create a second copy."""
+    env = Env()
+    token = env.login()
+    session = env.sessions.active()[0]
+
+    def decide(request):
+        # The other request finishes first and stores its own copy of the room.
+        other = {**_exposure("own-a", publicar=False, leer=False), "room_id": "rc-dana",
+                 "room_type": "d", "nombre": "ana"}
+        env.sessions.add_own_temporary(session.session_id, other, frozenset({"READ"}), None)
+        return _temporary({"POST"})(request)
+
+    env.room_decision = decide
+    body = {"availableId": ANA_ID, "permissions": ["POST"]}
+    response = env.call("POST", REQUESTS, body, token=token)
+    assert response.status == 201, response.body
+    assert response.body["roomId"] == "own-a"
+    assert response.body["permissions"] == ["READ", "POST"]
+    assert list(session.own_exposures) == ["own-a"]
+    rooms = [r["roomId"] for r in env.call("GET", "/v1/rooms", token=token).body["items"]]
+    assert rooms == ["r1", "r2", "own-a"]
+
+
+def _disable_r2(env):
+    """The owner disabled r2: the app's snapshot moves it out of "salas"."""
+    disabled = env.settings["salas"].pop(1)
+    env.settings["salas_deshabilitadas"] = [disabled]
+
+
+def test_disabled_room_is_not_listed_nor_available():
+    env = Env()
+    token = env.login()
+    _disable_r2(env)
+    rooms = env.call("GET", "/v1/rooms", token=token).body["items"]
+    assert [room["roomId"] for room in rooms] == ["r1"]
+    available = env.call("GET", "/v1/rooms/available", token=token).body["items"]
+    assert available_id("srv1", "rc-r2") not in {item["availableId"] for item in available}
+    _assert_problem(env.call("GET", "/v1/rooms/r2/messages", token=token), 404)
+
+
+def test_request_for_a_disabled_room_is_not_found_without_popup():
+    env = Env()
+    token = env.login()
+    _disable_r2(env)
+    body = {"availableId": available_id("srv1", "rc-r2"), "permissions": ["READ"]}
+    _assert_problem(env.call("POST", REQUESTS, body, token=token), 404)
+    assert env.room_requests == []
+
+
+def _pause_current(env, paused=True):
+    (session,) = env.sessions.active()
+    assert env.sessions.set_paused(session.session_id, paused)
+
+
+def test_paused_session_is_refused_until_resumed():
+    env = Env()
+    token = env.login()
+    _pause_current(env)
+    _assert_problem(env.call("GET", "/v1/rooms", token=token), 403, "SESSION_PAUSED")
+    body = {"text": "hi"}
+    _assert_problem(env.call("POST", "/v1/rooms/r1/messages", body, token=token), 403, "SESSION_PAUSED")
+    assert env.rooms.posted == []
+    _pause_current(env, False)
+    assert env.call("GET", "/v1/rooms", token=token).status == 200
+
+
+def test_paused_session_can_still_log_out():
+    env = Env()
+    token = env.login()
+    _pause_current(env)
+    assert env.call("DELETE", "/v1/sessions/current", token=token).status == 204
     assert env.sessions.active() == []

@@ -12,9 +12,11 @@ from mk96_app_debian_rocket_tool.local_api_sessions import (
     PostRateLimiter,
     SessionOptions,
     SessionStore,
-    effective_grant,
+    TemporaryGrant,
+    effective_permissions,
     render_prefix,
     sanitize_client_name,
+    session_exposure,
 )
 
 START = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
@@ -107,21 +109,25 @@ def test_revoke_and_revoke_all():
     assert store.active() == []
 
 
-def test_effective_grant_is_intersection_with_config():
+NONE = frozenset()  # no temporary permissions
+
+
+def test_effective_permissions_is_intersection_with_config():
     grant = Grant("r1", frozenset({"READ", "POST"}))
     exposure = {"id": "r1", "leer": True, "publicar": False}
-    assert effective_grant(grant, exposure, ALL) == Grant("r1", frozenset({"READ"}))
-    assert effective_grant(grant, None, ALL) is None
-    assert effective_grant(None, exposure, ALL) is None
-    assert effective_grant(grant, {"id": "r1", "leer": False, "publicar": False}, ALL) is None
+    assert effective_permissions(grant, exposure, NONE, ALL) == {"READ"}
+    assert effective_permissions(None, exposure, NONE, ALL) == NONE
+    no_flags = {"id": "r1", "leer": False, "publicar": False}
+    assert effective_permissions(grant, no_flags, NONE, ALL) == NONE
 
 
-def test_effective_grant_drops_permissions_the_rocket_user_lacks():
+def test_effective_permissions_drops_permissions_the_rocket_user_lacks():
     exposure = {"id": "r1", **{key: True for key in PERMISSION_CONFIG_KEYS.values()}}
     read_post = frozenset({"READ", "POST"})
     grant = Grant("r1", frozenset(PERMISSIONS))
-    assert effective_grant(grant, exposure, read_post) == Grant("r1", read_post)
-    assert effective_grant(Grant("r1", frozenset({"CLEAN"})), exposure, read_post) is None
+    assert effective_permissions(grant, exposure, NONE, read_post) == read_post
+    clean = Grant("r1", frozenset({"CLEAN"}))
+    assert effective_permissions(clean, exposure, NONE, read_post) == NONE
 
 
 def test_login_guard_single_pending():
@@ -168,6 +174,16 @@ def test_post_rate_limiter_allows_120_then_waits():
     assert limiter.check("s1") is None
 
 
+def test_post_rate_limiter_forgets_sessions_idle_for_a_window():
+    clock = FakeClock()
+    limiter = PostRateLimiter(clock=clock)
+    for session_id in ("s1", "s2", "s3"):
+        limiter.check(session_id)
+    clock.advance(seconds=60)
+    limiter.check("s4")
+    assert limiter.tracked_sessions() == 1
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
@@ -187,17 +203,23 @@ def test_sanitize_client_name(raw, expected):
 
 
 @pytest.mark.parametrize("value", ["false", 1, None])
-def test_effective_grant_non_boolean_exposure_values_deny(value):
+def test_effective_permissions_non_boolean_exposure_values_deny(value):
     exposure = {key: value for key in PERMISSION_CONFIG_KEYS.values()}
-    assert effective_grant(Grant("r1", frozenset(PERMISSIONS)), exposure, ALL) is None
+    grant = Grant("r1", frozenset(PERMISSIONS))
+    assert effective_permissions(grant, exposure, NONE, ALL) == NONE
 
 
 @pytest.mark.parametrize(
     ("template", "client", "expected"),
     [
+        ("🤖 [{cliente}]", "claude", "🤖 [claude] "),
+        ("[Bot]", "x", "[Bot] "),
+        ("{x} {", "c", "{x} { "),
+        # Templates saved with the old trailing space never give a double space.
         ("🤖 [{cliente}] ", "claude", "🤖 [claude] "),
-        ("[Bot] ", "x", "[Bot] "),
-        ("{x} {", "c", "{x} {"),
+        ("📢  ", "c", "📢 "),
+        ("", "c", ""),
+        ("   ", "c", ""),
         (None, "c", ""),
     ],
 )
@@ -283,9 +305,9 @@ def _flags(*allowed):
         (PERMISSIONS, (), None),
     ],
 )
-def test_effective_grant_intersects_five_permissions(granted, allowed, expected):
-    result = effective_grant(Grant("r1", frozenset(granted)), _flags(*allowed), ALL)
-    assert result == (None if expected is None else Grant("r1", frozenset(expected)))
+def test_effective_permissions_intersects_five_permissions(granted, allowed, expected):
+    result = effective_permissions(Grant("r1", frozenset(granted)), _flags(*allowed), NONE, ALL)
+    assert result == frozenset(expected or ())
 
 
 def test_renew_extends_from_now_and_keeps_token():
@@ -316,3 +338,231 @@ def test_renew_refuses_revoked_expired_or_no_expiry():
     assert store.authenticate("whatever") is None
     assert expired.expires_at == START + timedelta(hours=1)
     assert revoked.session_id not in [s.session_id for s in store.active()]
+
+
+def _own_exposure(exposure_id="e1"):
+    return {
+        "id": exposure_id,
+        "servidor_id": "s1",
+        "room_id": "rid1",
+        "room_type": "c",
+        "nombre": "general",
+        **{key: False for key in PERMISSION_CONFIG_KEYS.values()},
+    }
+
+
+def test_temporary_grant_active_until_expiry():
+    clock = FakeClock()
+    store = _store(clock)
+    session, _ = _create(store, ttl_hours=24)
+    grant = TemporaryGrant("e1", frozenset({"POST"}), clock() + timedelta(hours=1))
+    assert store.add_temporary(session.session_id, grant) is True
+    assert store.temporary_permissions(session.session_id) == {"e1": frozenset({"POST"})}
+    clock.advance(minutes=60)
+    assert store.temporary_permissions(session.session_id) == {}
+
+
+def test_temporary_grant_until_session_end_never_expires_alone():
+    clock = FakeClock()
+    store = _store(clock)
+    session, _ = _create(store, ttl_hours=NO_EXPIRY)
+    store.add_temporary(session.session_id, TemporaryGrant("e1", frozenset({"POST"}), None))
+    clock.advance(days=10)
+    assert store.temporary_permissions(session.session_id) == {"e1": frozenset({"POST"})}
+
+
+def test_own_exposure_dropped_with_its_last_temporary_grant():
+    clock = FakeClock()
+    store = _store(clock)
+    session, _ = _create(store, ttl_hours=24)
+    until = clock() + timedelta(hours=1)
+    store.add_own_temporary(session.session_id, _own_exposure(), frozenset({"POST"}), until)
+    assert "e1" in session.own_exposures
+    clock.advance(hours=2)
+    store.temporary_permissions(session.session_id)
+    assert session.own_exposures == {}
+    assert session.temporary == []
+
+
+def test_add_grant_unions_permissions():
+    store = _store(FakeClock())
+    session, _ = _create(store)
+    store.add_grant(session.session_id, "e1", frozenset({"READ"}))
+    store.add_grant(session.session_id, "e1", frozenset({"POST"}))
+    assert session.grants["e1"].permissions == frozenset({"READ", "POST"})
+
+
+def test_effective_permissions_adds_temporary_over_config_flags():
+    exposure = {**_own_exposure(), PERMISSION_CONFIG_KEYS["READ"]: True}
+    grant = Grant("e1", frozenset({"READ", "POST"}))
+    temporary = frozenset({"POST"})
+    assert effective_permissions(grant, exposure, temporary, ALL) == {"READ", "POST"}
+    assert effective_permissions(grant, exposure, temporary, frozenset({"READ"})) == {"READ"}
+    assert effective_permissions(None, _own_exposure(), temporary, ALL) == {"POST"}
+
+
+def test_session_exposure_looks_in_config_then_own():
+    store = _store(FakeClock())
+    session, _ = _create(store)
+    session.own_exposures["e2"] = _own_exposure("e2")
+    config = [_own_exposure("e1")]
+    assert session_exposure(session, config, "e1") is config[0]
+    assert session_exposure(session, config, "e2") is session.own_exposures["e2"]
+    assert session_exposure(session, config, "e3") is None
+
+
+def test_add_temporary_to_revoked_session_is_false():
+    store = _store(FakeClock())
+    session, _ = _create(store)
+    store.revoke(session.session_id)
+    grant = TemporaryGrant("e1", frozenset({"POST"}), None)
+    assert store.add_temporary(session.session_id, grant) is False
+    own = _own_exposure()
+    assert store.add_own_temporary(session.session_id, own, grant.permissions, None) is None
+    assert store.add_grant(session.session_id, "e1", frozenset({"POST"})) is False
+    assert store.temporary_permissions(session.session_id) == {}
+
+
+def test_move_temporary_rekeys_grants_and_drops_own_exposure():
+    clock = FakeClock()
+    store = _store(clock)
+    session, _ = _create(store, ttl_hours=24)
+    until = clock() + timedelta(hours=1)
+    store.add_own_temporary(session.session_id, _own_exposure(), frozenset({"POST"}), until)
+    store.add_temporary(session.session_id, TemporaryGrant("e2", frozenset({"READ"}), None))
+    store.move_temporary(session.session_id, "e1", "cfg1")
+    assert session.own_exposures == {}
+    assert session.temporary == [
+        TemporaryGrant("cfg1", frozenset({"POST"}), until),
+        TemporaryGrant("e2", frozenset({"READ"}), None),
+    ]
+    store.move_temporary("gone", "e1", "cfg1")  # unknown session: nothing happens
+
+
+def test_add_own_temporary_stores_the_copy_and_returns_it():
+    store = _store(FakeClock())
+    session, _ = _create(store, ttl_hours=24)
+    own = _own_exposure()
+    assert store.add_own_temporary(session.session_id, own, frozenset({"POST"}), None) is own
+    assert session.own_exposures == {"e1": own}
+    assert session.temporary == [TemporaryGrant("e1", frozenset({"POST"}), None)]
+
+
+def test_add_own_temporary_reuses_an_existing_copy_of_the_same_room():
+    store = _store(FakeClock())
+    session, _ = _create(store, ttl_hours=24)
+    first = _own_exposure("e1")
+    store.add_own_temporary(session.session_id, first, frozenset({"READ"}), None)
+    second = _own_exposure("e2")
+    got = store.add_own_temporary(session.session_id, second, frozenset({"POST"}), None)
+    assert got is first
+    assert list(session.own_exposures) == ["e1"]
+    assert store.temporary_permissions(session.session_id) == {"e1": frozenset({"READ", "POST"})}
+
+
+def test_add_own_temporary_keeps_copies_of_other_rooms_apart():
+    store = _store(FakeClock())
+    session, _ = _create(store, ttl_hours=24)
+    store.add_own_temporary(session.session_id, _own_exposure("e1"), frozenset({"READ"}), None)
+    other_server = {**_own_exposure("e2"), "servidor_id": "s2"}
+    other_room = {**_own_exposure("e3"), "room_id": "rid3"}
+    for other in (other_server, other_room):
+        stored = store.add_own_temporary(session.session_id, other, frozenset({"READ"}), None)
+        assert stored is other
+    assert list(session.own_exposures) == ["e1", "e2", "e3"]
+
+
+def test_set_grant_replaces_the_room_permissions_and_empty_drops_the_room():
+    store = _store(FakeClock())
+    session, _ = _create(store)
+    store.add_grant(session.session_id, "e1", frozenset({"READ", "POST"}))
+    assert store.set_grant(session.session_id, "e1", frozenset({"READ"}))
+    assert session.grants["e1"].permissions == frozenset({"READ"})
+    assert store.set_grant(session.session_id, "e1", frozenset())
+    assert "e1" not in session.grants
+    assert not store.set_grant("gone", "e1", frozenset({"READ"}))
+
+
+def test_remove_temporary_drops_that_grant_and_an_own_room_left_without_grants():
+    store = _store(FakeClock())
+    session, _ = _create(store, ttl_hours=24)
+    store.add_own_temporary(session.session_id, _own_exposure(), frozenset({"POST"}), None)
+    kept = TemporaryGrant("cfg1", frozenset({"READ"}), None)
+    store.add_temporary(session.session_id, kept)
+    assert store.remove_temporary(session.session_id, session.temporary[0])
+    assert session.temporary == [kept]
+    assert session.own_exposures == {}
+    missing = TemporaryGrant("x", frozenset({"READ"}), None)
+    assert not store.remove_temporary(session.session_id, missing)
+
+
+def test_temporary_on_the_same_room_merges_into_one_grant_with_the_later_end():
+    clock = FakeClock()
+    store = _store(clock)
+    session, _ = _create(store, ttl_hours=24)
+    soon, later = clock() + timedelta(hours=1), clock() + timedelta(hours=4)
+    store.add_temporary(session.session_id, TemporaryGrant("cfg1", frozenset({"POST"}), later))
+    store.add_temporary(session.session_id, TemporaryGrant("cfg1", frozenset({"READ"}), soon))
+    assert session.temporary == [TemporaryGrant("cfg1", frozenset({"READ", "POST"}), later)]
+    # "until the session ends" (None) is the longest
+    store.add_temporary(session.session_id, TemporaryGrant("cfg1", frozenset({"EDIT"}), None))
+    assert session.temporary == [
+        TemporaryGrant("cfg1", frozenset({"READ", "POST", "EDIT"}), None)
+    ]
+
+
+def test_own_temporary_on_the_same_room_merges_too():
+    store = _store(FakeClock())
+    session, _ = _create(store, ttl_hours=24)
+    store.add_own_temporary(session.session_id, _own_exposure("e1"), frozenset({"POST"}), None)
+    store.add_own_temporary(session.session_id, _own_exposure("e2"), frozenset({"READ"}), None)
+    assert session.temporary == [TemporaryGrant("e1", frozenset({"READ", "POST"}), None)]
+
+
+def test_set_temporary_permissions_replaces_and_empty_removes():
+    store = _store(FakeClock())
+    session, _ = _create(store, ttl_hours=24)
+    store.add_own_temporary(session.session_id, _own_exposure(), frozenset({"POST"}), None)
+    grant = session.temporary[0]
+    assert store.set_temporary_permissions(session.session_id, grant, frozenset({"READ"}))
+    assert session.temporary == [TemporaryGrant("e1", frozenset({"READ"}), None)]
+    assert store.set_temporary_permissions(session.session_id, session.temporary[0], frozenset())
+    assert session.temporary == [] and session.own_exposures == {}
+    assert not store.set_temporary_permissions(session.session_id, grant, frozenset({"READ"}))
+
+
+def test_set_options_changes_what_a_renewal_uses():
+    clock = FakeClock()
+    store = _store(clock)
+    session, _ = _create(store, ttl_hours=8)
+    expires = session.expires_at
+    options = SessionOptions(ttl_hours=1, max_read=100, prefix_template="[x] ")
+    assert store.set_options(session.session_id, options)
+    assert session.options == options and session.expires_at == expires
+    assert store.renew(session.session_id)
+    assert session.expires_at == clock() + timedelta(hours=1)
+    assert not store.set_options("gone", options)
+
+
+def test_renew_applies_a_duration_changed_to_or_from_no_expiry():
+    clock = FakeClock()
+    store = _store(clock)
+    timed, _ = _create(store, ttl_hours=8)
+    store.set_options(timed.session_id, SessionOptions(NO_EXPIRY, 500, None))
+    assert store.renew(timed.session_id) and timed.expires_at is None
+    forever, _ = _create(store, ttl_hours=NO_EXPIRY)
+    store.set_options(forever.session_id, SessionOptions(4, 500, None))
+    assert store.renew(forever.session_id)
+    assert forever.expires_at == clock() + timedelta(hours=4)
+
+
+def test_set_paused_marks_and_unmarks_a_live_session():
+    clock = FakeClock()
+    store = _store(clock)
+    session, token = _create(store)
+    assert session.paused is False
+    assert store.set_paused(session.session_id, True)
+    assert store.authenticate(token).paused is True  # still found: the routes refuse it
+    assert store.set_paused(session.session_id, False)
+    assert session.paused is False
+    assert not store.set_paused("gone", True)

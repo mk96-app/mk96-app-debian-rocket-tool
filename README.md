@@ -64,7 +64,7 @@ Un calendario local (funciona aunque no estés conectado a ningún servidor):
 | Alertas | Lista tus reglas con una casilla para activar o desactivar cada una |
 | Reuniones | Muestra las próximas reuniones y da acceso a su configuración |
 | API | Con la API en marcha, cada sesión (Copiar token, Renovar, Revocar), "Nueva sesión..." y "Revocar todas" (pide confirmación); siempre "⚙ Configurar API...", que abre la pestaña API local |
-| Herramientas | "Marcar como leído...", cambiar tu estado (disponible, ausente, ocupado, invisible) y abrir la carpeta de sonidos propios |
+| Herramientas | "Marcar como leído...", cambiar tu estado (disponible, ausente, ocupado, invisible), abrir la carpeta de sonidos propios e instalar o actualizar la skill de IA |
 | No molestar | Silencio de 1 hora, 4 horas o indefinido, y "Desactivar" |
 | Salir | Cierra la aplicación |
 
@@ -107,7 +107,7 @@ Historial de solo lectura de una sala y respuesta de una línea, sin abrir Rocke
 2. Instálalo con `apt`, para que resuelva las dependencias:
 
    ```
-   sudo apt install ./mk96-app-debian-rocket-tool_26-12-1.deb
+   sudo apt install ./mk96-app-debian-rocket-tool_26-12-2.deb
    ```
 
 3. Durante la instalación se pregunta si quieres que la app arranque con la sesión
@@ -179,21 +179,32 @@ Para sacar una versión nueva:
 Una API HTTP local genérica (no ligada a ninguna herramienta de IA) permite que programas de
 tu equipo listen las salas de Rocket.Chat que elijas, lean su historial, publiquen en ellas y,
 si lo permites, editen, borren o vacíen mensajes, siempre con tu aprobación. Viene
-**desactivada por defecto** y no se expone ninguna sala hasta que la eliges.
+**desactivada por defecto** y no se expone ninguna sala hasta que la eliges (o apruebas una
+solicitud; ver [Pedir salas](#pedir-salas)).
 
 ### Activarla
 
 1. Abre **Configuración...** y ve a la pestaña **API local**.
-2. Activa la API. Debajo de las salas, la sección **Valores por defecto** resume en una línea
+2. Pulsa **Conectar**. A su derecha se ve el estado: en verde "Activa" con la ruta del
+   socket cuando está escuchando, en gris "Desactivada", o en rojo el motivo si no pudo
+   arrancar. Debajo de las salas, la sección **Valores por defecto** resume en una pequeña tabla
    la duración, el máximo de mensajes, el prefijo y el borrado del portapapeles; su botón **Editar** abre una ventana
-   pequeña donde eliges la **duración** de las sesiones (1 h, 4 h, 8 h, 1 día,
-   1 semana, 1 mes, 1 trimestre, 1 año o sin caducidad; por defecto 8 h) y del máximo de mensajes que una sesión puede leer hacia atrás (**Máx. mensajes**: 100, 500 o 1000; por
+   pequeña donde eliges la **duración** de las sesiones (1 h, 4 h, 8 h, 1 d (día),
+   1 S (semana), 1 M (mes), 3 M (trimestre), 1 A (año) o sin caducidad; por defecto 8 h) y del máximo de mensajes que una sesión puede leer hacia atrás (**Máx. mensajes**: 100, 500 o 1000; por
    defecto 500). Cada sesión puede cambiarlos en la ventana de aprobación. **Borrar
    portapapeles** (15 s, 30 s, 45 s, 1 min, 2 min, 5 min o Nunca; por defecto 45 s) es el
    tiempo tras el que un token copiado se borra del portapapeles.
-3. En esa misma ventana elige el **Prefijo** por defecto en un desplegable (ver más abajo);
-   los botones de al lado añaden, editan o quitan tus plantillas propias.
-4. Añade las salas que quieres exponer (por servidor) y marca sus permisos en cada una:
+3. En esa misma ventana, en el bloque **Prefijo**, elige el prefijo por defecto en un
+   desplegable con los nombres de las plantillas (ver más abajo); la línea "Ej:" de debajo
+   muestra cómo queda un mensaje, cortada con "…" si el prefijo es muy largo. Los botones de
+   al lado añaden, editan o quitan tus plantillas propias.
+4. Añade las salas que quieres exponer (por servidor) con **+ Añadir sala**: primero eliges la
+   sala y después sus permisos (con **Atrás** para volver a elegir sala). La casilla de la
+   izquierda de cada sala la **habilita**: una sala deshabilitada es invisible para la API
+   (las sesiones pierden el acceso y no se ofrece al crear ni al pedir salas) pero conserva sus
+   permisos, y al volver a habilitarla todo vuelve a funcionar. La casilla de encima habilita o
+   deshabilita todas las que muestra el buscador, y debajo se ve "N de M habilitadas". Luego
+   puedes cambiar los permisos de cada una en la tabla:
    **Leer**, **Publicar**, **Editar**, **Borrar** y **Limpiar** (ver
    [Editar, borrar y limpiar](#editar-borrar-y-limpiar)). Editar, Borrar y Limpiar vienen
    desmarcados, también en las salas que ya tenías expuestas. Una sala sin ningún permiso no
@@ -201,9 +212,39 @@ si lo permites, editen, borren o vacíen mensajes, siempre con tu aprobación. V
    desmarcados y desactivados (ver [Permisos según tu usuario de
    Rocket.Chat](#permisos-según-tu-usuario-de-rocketchat)).
 
-La pestaña también lista las sesiones activas y permite **copiar su token**, revocarlas o **renovarlas** (el
-contador de caducidad vuelve a empezar con la misma duración y el token no cambia; no se
-ofrece en las sesiones sin caducidad, y una sesión ya caducada no se puede renovar). En el menú de la bandeja,
+La pestaña también lista las sesiones activas, cada una con un resumen corto (cliente,
+origen —el programa que la pidió o "Manual"—, número de salas, temporales y caducidad), una
+casilla para **pausarla** (desmarcada = pausada, con el texto en gris; la de encima pausa o
+reanuda todas las que muestra el buscador), un
+botón pequeño para **copiar su token**, **Gestionar** y **Revocar**. **+ Nueva sesión** sale
+desactivado, con el motivo en rojo debajo, si la API no está activa o no hay ninguna sala
+habilitada con algún permiso. Las salas expuestas y las
+sesiones tienen un buscador encima para filtrar la lista. En toda la app, los botones que
+eliminan o revocan son rojos con una papelera y los que editan o gestionan, azules con un
+lápiz. **Gestionar** abre una ventana de la sesión, igual que la de crear
+sesión, con su cliente, origen, carpeta (si se conoce) y caducidad, donde puedes:
+
+- Cambiar su **Prefijo**, **Duración** y **Lectura máxima**. La duración nueva se aplica al
+  renovar.
+- **Renovarla**: el botón dice el resultado ("Renovar (HH:MM)", con la fecha si es
+  otro día, o "Renovar sin caducidad"
+  si elegiste esa duración); el contador de caducidad vuelve a empezar con la duración elegida
+  y el token no cambia. No se ofrece si la sesión no caduca y su duración sigue siendo "Sin
+  caducidad", y una sesión ya caducada no se puede renovar.
+- Copiar el token.
+- **Salas**: la misma tabla que al crear una sesión, con todas las salas habilitadas; las de
+  la sesión salen incluidas. Incluir una sala se la da a la sesión con los permisos marcados,
+  quitarla se la retira, y los permisos se cambian con el mismo límite que la configuración de
+  esa sala y tu usuario de Rocket.Chat.
+- **Temporales**: debajo, con las mismas columnas, cada permiso temporal con su final
+  ("hasta HH:MM" o "hasta fin de sesión") para cambiar sus permisos (solo los limita tu
+  usuario de Rocket.Chat), quitarlo con la papelera o añadir uno a mano con **+ Añadir
+  temporal** (cualquier sala o MD tuyo, los permisos y la duración, igual que en
+  [Pedir salas](#pedir-salas)). Cada sala tiene un solo permiso temporal: si se vuelve a pedir
+  o añadir uno en la misma sala, se suman los permisos y se queda el final más lejano.
+
+Los cambios se aplican al momento y la ventana se cierra sola si la sesión se revoca o caduca.
+En el menú de la bandeja,
 el menú **API** muestra las mismas sesiones, "Nueva sesión...", "Revocar todas" (pide confirmación antes de revocar) y "⚙ Configurar API...".
 
 #### Sesiones manuales y copiar el token
@@ -211,8 +252,12 @@ el menú **API** muestra las mismas sesiones, "Nueva sesión...", "Revocar todas
 Además de las sesiones que aprueba un programa al conectarse, puedes crear una **a mano** para
 pasarle el token a una herramienta: pulsa **+ Nueva sesión** en la pestaña o, en la bandeja,
 **API ▸ Nueva sesión...**. Eliges el nombre del cliente, las salas
-(Leer, Publicar, Editar, Borrar o Limpiar; hace falta al menos un permiso), el prefijo, la
-duración y la lectura máxima, y la ventana muestra el token con un botón **Copiar**. Todas las
+(Leer, Publicar, Editar, Borrar o Limpiar; hace falta al menos una sala con un permiso: solo
+las sesiones que pide un programa pueden empezar sin salas), el prefijo, la
+duración y la lectura máxima, y la ventana muestra el token con un botón para copiarlo. En la
+tabla de salas cada sala sale con sus permisos por defecto ya marcados y sin incluir: marca la
+casilla de la izquierda para incluirla (si no, sus permisos se ven en gris). La casilla de
+encima de la tabla incluye o quita de golpe todas las salas que muestra el buscador. Todas las
 sesiones (manuales o pedidas por un programa) permiten **Copiar token** más tarde, desde la
 pestaña o la bandeja, mientras la sesión exista. Ese token se guarda **solo en memoria** (nunca
 en disco ni en los logs) y se pierde al cerrar la aplicación o revocar la sesión. Al copiarlo,
@@ -242,14 +287,33 @@ TOKEN=<token de la respuesta anterior>
 # 3. Listar las salas concedidas a la sesión (usa el roomId de cada una abajo)
 curl --unix-socket "$S" http://local/v1/rooms -H "Authorization: Bearer $TOKEN"
 
+# 3b. Salas y mensajes directos tuyos que la sesión aún no puede usar (ver "Pedir salas")
+curl --unix-socket "$S" http://local/v1/rooms/available -H "Authorization: Bearer $TOKEN"
+
+# 3c. Pedir permisos en una sala (ventana de aprobación; espera hasta 60 s)
+curl --unix-socket "$S" http://local/v1/rooms/requests \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"availableId": "<availableId>", "permissions": ["READ", "POST"], "reason": "Avisar a Ana"}'
+# -> 201 {"roomId": ..., "name": ..., "displayName": ..., "permissions": [...], "temporaryPermissions": [...], ...}
+
 # 4. Leer el historial, del más nuevo al más antiguo (pageSize, pageToken de nextPageToken; Rocket.Chat limita el tamaño real de página, así que sigue pidiendo páginas hasta que `nextPageToken` sea null)
 curl --unix-socket "$S" "http://local/v1/rooms/<roomId>/messages?pageSize=50" \
+  -H "Authorization: Bearer $TOKEN"
+
+# 4b. Leer solo lo nuevo desde una fecha (ts del último mensaje que ya tienes)
+curl --unix-socket "$S" "http://local/v1/rooms/<roomId>/messages?since=2026-11-30T12:00:00Z" \
   -H "Authorization: Bearer $TOKEN"
 
 # 5. Publicar un mensaje
 curl --unix-socket "$S" http://local/v1/rooms/<roomId>/messages \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"text": "Hello"}'
+# -> 201 {"id": ..., "ts": ..., "text": ..., "threadId": null}
+
+# 5b. Responder en un hilo, con una clave para poder reintentar sin duplicar
+curl --unix-socket "$S" http://local/v1/rooms/<roomId>/messages \
+  -H "Authorization: Bearer $TOKEN" -H 'Idempotency-Key: 7f1c2b' \
+  -H 'Content-Type: application/json' -d '{"text": "Reply", "threadId": "<messageId>"}'
 
 # 6. Cerrar la sesión
 curl --unix-socket "$S" -X DELETE http://local/v1/sessions/current \
@@ -257,9 +321,106 @@ curl --unix-socket "$S" -X DELETE http://local/v1/sessions/current \
 ```
 
 Para editar, borrar o vaciar una sala, ver [Editar, borrar y limpiar](#editar-borrar-y-limpiar).
+Para pedir más salas o permisos (pasos 3b y 3c), ver [Pedir salas](#pedir-salas).
 
 `clientName` admite de 1 a 32 letras, dígitos, espacios, `.`, `-` o `_`. Los errores usan
 `application/problem+json`.
+
+Puedes **pausar** una sesión desde la pestaña (casilla de su fila): mientras está pausada el
+token sigue existiendo, pero toda petición responde `403` con código `SESSION_PAUSED` (salvo
+cerrar la sesión, `DELETE /v1/sessions/current`). Al reanudarla vuelve a funcionar igual.
+
+La sesión puede empezar **sin salas**: no hace falta tener ninguna expuesta ni marcar ningún
+permiso al aprobar (la ventana avisa: "La sesión no tendrá salas; podrá pedirlas."). Esa sesión
+puede leer su información, listar salas disponibles y pedirlas; las rutas de una sala responden
+`404`.
+
+### Pedir salas
+
+Una sesión puede pedir permisos en una sala sin que la hayas expuesto antes.
+
+- `GET /v1/rooms/available`: los canales, grupos privados y mensajes directos de tu usuario de
+  Rocket.Chat, en servidores conectados, que la sesión **aún no puede usar** (no expuestas, o
+  expuestas pero sin permisos para esta sesión). Cada elemento: `availableId` (id opaco, no es el de
+  Rocket.Chat), `name`, `displayName`, `type` (`c`, `p` o `d`), `server` y `exposed` (si ya está
+  en tu configuración). En un mensaje directo, `name` es el usuario de la otra persona y
+  `displayName` su nombre visible. Ordenadas por nombre.
+- La lista sale de la última lectura de tus suscripciones (al conectar, cada 15 minutos y al
+  abrir la pestaña **API local**): una sala a la que te unes después aparece como mucho a los
+  15 minutos, o al abrir la pestaña.
+- `POST /v1/rooms/requests`: cuerpo `{"roomId" | "availableId", "permissions": [...],
+  "reason": "..."}`. Exactamente uno de `roomId` (sala que la sesión ya ve) o `availableId`;
+  `permissions` obligatorio y no vacío (`READ`, `POST`, `EDIT`, `DELETE`, `CLEAN`); `reason`
+  opcional, hasta 200 caracteres, se muestra como texto plano. Un campo inválido responde
+  `400` con `errors` (sin ventana) y un id desconocido, `404`. Si tu usuario de Rocket.Chat no
+  tiene en esa sala alguno de los permisos pedidos, `403` sin ventana.
+
+| Caso | Resultado |
+|---|---|
+| La sesión ya tiene todos los permisos pedidos | `200` con la sala, sin ventana |
+| Sala no expuesta | Ventana con opción **Temporal** y **Permanente** |
+| Sala expuesta, y algún permiso pedido está desmarcado en la configuración | Ventana con **Temporal** y **Permanente** |
+| Sala expuesta, la configuración permite todo lo pedido, pero la sesión no lo tiene | Ventana solo con **Temporal** |
+
+La ventana **Solicitud de permisos** muestra el cliente, programa, carpeta y PID, la sala
+(nombre, nombre visible si aporta algo, como el de la persona de un mensaje directo, tipo,
+servidor, si está configurada), el motivo y los permisos pedidos como casillas
+(ya marcadas; puedes desmarcar; los que tu usuario de Rocket.Chat no tiene salen desactivados).
+Eliges:
+
+- **Temporal** (por defecto): **1 hora** (por defecto), **4 horas**, **8 horas**, **1 día** o
+  **Hasta que acabe la sesión**; nunca más allá de la caducidad de la sesión (las opciones que
+  se pasarían no aparecen). Los permisos pueden superar lo que dice la configuración, no tocan
+  `config.yaml` y solo viven en memoria con la sesión. En una sala expuesta se suman a los
+  de la sesión, con el mismo `roomId`; en una no expuesta, la sesión recibe una sala propia
+  (con su `roomId`) que desaparece al acabar su último permiso temporal. Al acabar, la sala
+  vuelve a lo que la sesión tenía antes. Renovar o revocar la sesión no alarga los permisos
+  temporales.
+- **Permanente** (solo si la tabla lo ofrece): **Añadir a la configuración** (sala no
+  expuesta) o **Activar en la configuración** (solo se activan los permisos marcados, nunca se
+  desactiva ninguno). Tras **Permitir** sale una **segunda confirmación** que dice exactamente
+  qué cambia ("Se va a añadir la sala X a la configuración con Leer y Publicar" o "Se van a
+  activar Publicar y Editar en la sala X configurada"; en una sala configurada solo cuenta lo
+  marcado que aún está desactivado, y si no queda nada dice que la configuración no cambia);
+  **Cancelar** (foco por defecto) vuelve
+  a la primera ventana y **Confirmar** aplica el cambio, guarda la configuración y refresca la
+  pestaña.
+
+**Denegar** tiene el foco por defecto. La ventana se cancela sola a los 60 s (la segunda
+confirmación va dentro de esos 60 s).
+
+Respuestas: `201` con la sala si se concedió algo; `403` con código `DENIED` si se deniega (o
+se permite sin marcar ningún permiso) y `TIMEOUT` si no hubo respuesta; `409` si ya hay otra
+solicitud esperando; `429` con `Retry-After` tras 3 denegaciones o caducidades en 10 min (10
+min de bloqueo; este contador es aparte del de inicios de sesión); `401` si la sesión se revocó
+o caducó mientras la ventana estaba abierta.
+
+Las salas de `GET /v1/rooms`, `GET /v1/sessions/current` y la respuesta `201` llevan además
+`displayName` (nombre visible, como en `GET /v1/rooms/available`; `null` si no se conoce),
+`configured` (`false` si la sesión solo la tiene por un permiso temporal) y
+`temporaryPermissions`: `[{"permission": "POST", "expiresAt": "..."}]`, vacío si no hay;
+`expiresAt` es `null` hasta que acabe la sesión. La pestaña **API local** y el menú **API** de
+la bandeja añaden `· +N temporales` (N = permisos temporales activos) a la sesión.
+
+### Mensajes nuevos, hilos y reintentos
+
+- **Solo lo nuevo**: `since` (fecha ISO-8601 con zona, p. ej. `2026-11-30T12:00:00Z`) en
+  `GET .../messages` devuelve solo los mensajes posteriores a esa fecha, del más nuevo al más
+  antiguo. Si hay más de una página, sigue `nextPageToken` **manteniendo `since`** hasta que
+  sea `null`. Una fecha sin zona o no válida responde `400`. Con un desfase horario, escribe
+  el `+` como `%2B` en la URL (o usa `Z`).
+- **Hilos**: `threadId` en el cuerpo de `POST .../messages` publica la respuesta en ese hilo.
+  Es el `id` del primer mensaje del hilo (el historial lo da en `threadId` de cada respuesta,
+  o en `id` del mensaje que abrió el hilo). Vacío o que no sea texto: `400`; un hilo que
+  Rocket.Chat no acepta: `422`. La respuesta incluye `threadId` (`null` sin hilo).
+- **Reintentos sin duplicar**: si tu programa puede reintentar una publicación, envía la
+  cabecera `Idempotency-Key` (1 a 128 caracteres de `A-Z a-z 0-9 . _ : -`, p. ej. un UUID).
+  Repetir la misma clave con la misma sala, texto e hilo devuelve la respuesta de la primera
+  vez sin publicar otra vez (y no cuenta en el límite por minuto). La misma clave con otra
+  sala o cuerpo responde `422` (código `IDEMPOTENCY_KEY_REUSED`); si la primera petición aún
+  no ha terminado, `409` (código `IDEMPOTENCY_KEY_IN_USE`). Una publicación que falló no se
+  recuerda: reintentarla publica. Las claves son de cada sesión, se recuerdan 1 h y solo en
+  memoria.
 
 ### Opciones que el cliente puede pedir al iniciar sesión
 
@@ -293,8 +454,8 @@ defecto (`defaultId`, `null` si no hay):
 
 ```
 curl --unix-socket "$S" http://local/v1/prefix-templates
-# -> {"items": [{"id": "client-bot", "name": "Client", "text": "🤖 [{cliente}] ", "builtIn": true},
-#               {"id": "bot", "name": "Bot", "text": "🤖 ", "builtIn": true}],
+# -> {"items": [{"id": "client-bot", "name": "Client", "text": "🤖 [{cliente}]", "builtIn": true},
+#               {"id": "bot", "name": "Bot", "text": "🤖", "builtIn": true}],
 #     "defaultId": "client-bot"}
 ```
 
@@ -312,7 +473,7 @@ id antiguo da `400`.
   **Detalles** (desplegable), la cadena de procesos (nombre del ejecutable y, si difiere,
   su nombre de proceso entre paréntesis, p. ej. `2.1.332 (claude)`) y el PID. Además
   muestra las salas expuestas; puedes reducir sus permisos (Leer, Publicar, Editar, Borrar,
-  Limpiar) antes de permitir. Una sesión nunca recibe más de lo que permiten los ajustes y
+  Limpiar) o quitar salas antes de permitir. Una sesión nunca recibe más de lo que permiten los ajustes y
   tu usuario de Rocket.Chat, y los cambios en ambos se aplican a las sesiones abiertas.
 - En la misma ventana eliges, **para esa sesión**, el prefijo, la duración (de 1 h a 1 año, o sin caducidad)
   y la lectura máxima (100 / 500 / 1000). Aparecen preseleccionados los que pidió el cliente
@@ -322,10 +483,12 @@ id antiguo da `400`.
   eliges es la de por defecto. Debajo se ve un ejemplo del mensaje. El desplegable no crece
   por muchas plantillas que añadas.
   En el texto, `{cliente}` se sustituye por el nombre del cliente; cualquier otra llave se
-  publica tal cual. Siempre existen seis plantillas **de fábrica**, que no se pueden editar ni
-  borrar (se marcan con 🔒): "Client" (`🤖 [{cliente}] `, id `client-bot`, la plantilla por
-  defecto), "Bot" (`🤖 `, id `bot`), "Simple" (`[{cliente}] `), "Negrita"
-  (`*{cliente}:* `), "Auto" (`⚙️ [{cliente}] `) y "Aviso" (`📢 `). Además puedes añadir
+  publica tal cual. Detrás del prefijo siempre se añade un espacio, así que las plantillas
+  no lo llevan (si guardas una con espacios al final, se quitan). Siempre existen seis
+  plantillas **de fábrica**, que no se pueden editar ni borrar (se marcan con 🔒): "Client"
+  (`🤖 [{cliente}]`, id `client-bot`, la plantilla por defecto), "Bot" (`🤖`, id `bot`),
+  "Simple" (`[{cliente}]`), "Negrita" (`*{cliente}:*`), "Auto" (`⚙️ [{cliente}]`) y "Aviso"
+  (`📢`). Además puedes añadir
   **plantillas propias** con **+**, que sí se editan (✎) y se borran (🗑); una nueva queda
   como la de por defecto. En la ventana de aprobación eliges una plantilla o **Sin prefijo**.
 - El texto de la plantilla se copia a la sesión al aprobarla: editar o borrar la plantilla
@@ -394,7 +557,7 @@ curl --unix-socket "$S" -X POST http://local/v1/rooms/<roomId>/messages:clean \
 - **Editar** (`PATCH`) pide un `text` no vacío (`400` si falta) y antepone el prefijo de la
   sesión, como al publicar. **Editar** y **Borrar** cuentan en el mismo límite de 120
   acciones por minuto y sesión que publicar (`429`).
-- **Limpiar** siempre te pide confirmación en una ventana ("Confirmar limpieza de sala") con
+- **Limpiar** siempre te pide confirmación en una ventana ("Limpiar sala") con
   el cliente, el programa, la sala, el rango y qué pasa con los mensajes fijados. "Cancelar"
   tiene el foco por defecto y se cancela sola a los 60 s. Si cancelas responde `403` con
   código `DENIED`; si no contestas, `403` con código `TIMEOUT`. Si paras la API con la
@@ -422,11 +585,13 @@ curl --unix-socket "$S" -X POST http://local/v1/rooms/<roomId>/messages:clean \
 
 | Qué | Límite |
 |---|---|
-| Duración de la sesión | 1 h, 4 h, 8 h, 1 día, 1 semana, 1 mes, 1 trimestre, 1 año o sin caducidad, elegida por sesión en la ventana de aprobación (por defecto la de la pestaña, 8 h); el propietario puede renovarla desde la pestaña o la bandeja (mismo token, contador de caducidad de nuevo desde cero); los clientes no pueden renovar por la API, vuelven a iniciar sesión |
+| Duración de la sesión | 1 h, 4 h, 8 h, 1 d, 1 S, 1 M, 3 M, 1 A o sin caducidad, elegida por sesión en la ventana de aprobación (por defecto la de la pestaña, 8 h); el propietario puede renovarla desde la pestaña o la bandeja (mismo token, contador de caducidad de nuevo desde cero); los clientes no pueden renovar por la API, vuelven a iniciar sesión |
 | Mensajes por lectura | `pageSize` por defecto 100; máximo de la sesión (`pageSizeMax`) 100 / 500 / 1000, elegido por sesión (por defecto el de la pestaña, 500) |
 | Publicaciones, ediciones y borrados | 120 en total por minuto y sesión (`429`) |
+| Claves de reintento (`Idempotency-Key`) | se recuerdan 1 h desde que terminó la publicación |
 | Limpiezas | una pendiente de confirmación a la vez (`409`); cancelación automática a los 60 s |
 | Cuerpo de la petición | 1 MB |
+| Solicitud de salas | una pendiente (`409`); cancelación automática a los 60 s; 3 denegaciones o caducidades en 10 min bloquean las solicitudes 10 min (`429`) |
 | Inicio de sesión | una petición pendiente; denegación automática a los 60 s; 3 denegaciones o caducidades en 10 min bloquean los inicios de sesión 10 min |
 
 ### Campos de la sesión
@@ -455,6 +620,38 @@ de la sesión) y `prefix` (texto ya con el nombre del cliente, o `null` sin pref
   también mensajes de otros. Limpiar borra los de todos los miembros; por eso cada limpieza
   necesita tu confirmación.
 
+## Skill para asistentes de IA
+
+La app incluye una skill (`mk96-rocket-chat`) que permite a Claude Code y a Codex enviar y leer
+mensajes de Rocket.Chat a través de la [API local](#api-local): la descubren solos y piden
+permiso en una ventana de la app, sin que tengas que explicarles nada.
+
+En **Herramientas** hay una entrada que muestra su estado y abre la ventana **Skill de IA**.
+El estado se comprueba al arrancar la app, una vez al día y tras instalar:
+
+| Etiqueta | Significado |
+|---|---|
+| Instalar skill… | Falta en alguna herramienta detectada |
+| ⚠️ Instalar skill… | Hay una copia distinta de la que trae la app |
+| ✅ Instalar skill… | Todo coincide |
+| Skill de IA: no se encontró Claude Code ni Codex | No hay ninguna de las dos herramientas (desactivada) |
+
+La ventana lista Claude Code y Codex, cada uno con una casilla y su estado en color: **Al día**
+(verde), **Desactualizada** (naranja: la copia instalada no coincide con la de la app),
+**No instalada** o **No detectado** (gris, casilla desactivada). Salen marcadas las que faltan o
+están desactualizadas; puedes marcar también una al día para reinstalarla. **Instalar** copia
+la skill en las marcadas y la ventana dice dónde se ha instalado o actualizado; si falla,
+muestra el error y puedes volver a intentarlo.
+
+Dónde se instala:
+
+- Claude Code: `~/.claude/skills/mk96-rocket-chat/` (si existe `~/.claude`).
+- Codex: `~/.agents/skills/mk96-rocket-chat/` (si existe `~/.codex` o `codex` está en el `PATH`).
+
+Al actualizar se reemplaza la carpeta entera: los cambios que hayas hecho a mano en la copia
+instalada se pierden. Después, abre una sesión nueva de Claude Code o reinicia Codex para
+usarla.
+
 ## Cómo funciona por dentro
 
 La app consulta periódicamente la API REST de Rocket.Chat (una consulta por servidor conectado)
@@ -469,6 +666,7 @@ El diseño completo y las decisiones están en [`code/DESIGN.md`](code/DESIGN.md
 ├── build.sh                           Compila el .deb y lo deja en versions/<versión>/
 ├── README.md
 ├── .gitignore
+├── skills/mk96-rocket-chat/           Skill para asistentes de IA (SKILL.md)
 └── code/
     ├── DESIGN.md                      Diseño en detalle y decisiones técnicas
     ├── pyproject.toml
@@ -502,9 +700,14 @@ El diseño completo y las decisiones están en [`code/DESIGN.md`](code/DESIGN.md
     │   ├── local_api_routes.py        API local: rutas HTTP (GET /v1 las describe)
     │   ├── local_api_server.py        API local: servidor sobre el socket Unix
     │   ├── api_approval_dialog.py     API local: ventana para aprobar una sesión
+    │   ├── rooms_table.py             API local: tabla de salas con permisos (común)
+    │   ├── room_request_dialog.py     API local: ventana para pedir permisos en una sala
     │   ├── clean_confirm_dialog.py    API local: ventana para confirmar una limpieza de sala
     │   ├── manual_session_dialog.py   API local: ventana para crear una sesión a mano
+    │   ├── session_manage_dialog.py   API local: ventana Gestionar de una sesión
     │   ├── local_api_window.py        Pestaña API local
+    │   ├── skill_installer.py         Instala la skill de IA en Claude Code y Codex
+    │   ├── skill_dialog.py            Ventana "Skill de IA" (estado e instalación)
     │   ├── icons/                     Icono symbolic de la bandeja
     │   └── sounds/default/            501 sonidos CC0 en seis categorías y LICENSES.md
     └── tests/                         Tests de la lógica pura de cada módulo

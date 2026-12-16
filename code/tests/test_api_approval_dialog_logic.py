@@ -1,10 +1,10 @@
 import pytest
 
 from mk96_app_debian_rocket_tool.api_approval_dialog import (
-    MISSING_CAPABILITY_TOOLTIP,
-    check_state,
+    NO_ROOMS_NOTICE,
     grants_from_selection,
     initial_selection,
+    no_rooms_notice_visible,
     options_from_selection,
     short_path,
 )
@@ -204,21 +204,6 @@ def test_initial_selection_requested_template_deleted_meanwhile_falls_back_to_de
     assert result["requested"]["template"] is False
 
 
-def test_grid_shows_the_five_permissions_in_order():
-    from mk96_app_debian_rocket_tool.api_approval_dialog import GRID_PERMISSIONS
-
-    assert GRID_PERMISSIONS == (
-        ("READ", "R", "Leer"),
-        ("POST", "W", "Publicar"),
-        ("EDIT", "Ed", "Editar"),
-        ("DELETE", "Rm", "Borrar"),
-        ("CLEAN", "Cls", "Limpiar"),
-    )
-
-
-# -- permissions limited to what the Rocket.Chat user can do ----------------------------
-
-
 def test_selection_clipped_to_rocket_user_capabilities():
     exposure = _exposure("a", True, True, editar=True, borrar=True, limpiar=True)
     selection = {"a": frozenset(PERMISSIONS)}
@@ -235,18 +220,6 @@ def test_initial_selection_never_ticks_what_the_rocket_user_lacks():
     assert _initial([exposure], requested, read_post_only)["checks"] == {"a": POST}
 
 
-def test_check_state_tooltip_names_the_permission_and_why_it_is_missing():
-    assert MISSING_CAPABILITY_TOOLTIP == "Tu usuario de Rocket.Chat no tiene este permiso"
-    assert check_state("EDIT", True, True, READ_POST) == (
-        False,
-        False,
-        "Editar: Tu usuario de Rocket.Chat no tiene este permiso",
-    )
-    assert check_state("EDIT", True, True, frozenset(PERMISSIONS)) == (True, True, "Editar")
-    # Forbidden by the config only: insensitive, just the name.
-    assert check_state("POST", False, False, READ_POST) == (False, False, "Publicar")
-
-
 def test_prefix_choices_put_no_prefix_first():
     from mk96_app_debian_rocket_tool.api_approval_dialog import NO_PREFIX_ID, prefix_choices
 
@@ -257,3 +230,16 @@ def test_prefix_choices_put_no_prefix_first():
         ("m", "Mía — x "),
     ]
     assert NO_PREFIX_ID not in {t["id"] for t in templates}
+    # names only, where an example line shows the text
+    assert prefix_choices(templates, with_text=False) == [
+        (NO_PREFIX_ID, "Sin prefijo"),
+        ("bot", "Bot"),
+        ("m", "Mía"),
+    ]
+
+
+def test_no_rooms_notice_visible_only_when_nothing_ticked():
+    assert NO_ROOMS_NOTICE == "La sesión no tendrá salas; podrá pedirlas."
+    assert no_rooms_notice_visible({}) is True
+    assert no_rooms_notice_visible({"r1": NONE}) is True
+    assert no_rooms_notice_visible({"r1": READ}) is False

@@ -15,7 +15,7 @@ import secrets
 import threading
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from mk96_app_debian_rocket_tool.config import (
@@ -34,6 +34,11 @@ LOGIN_DENIAL_WINDOW_S = 600
 LOGIN_LOCK_S = 600
 POST_LIMIT_PER_WINDOW = 120
 POST_WINDOW_S = 60
+IDEMPOTENCY_TTL_S = 3600
+IDEMPOTENCY_NEW = "NEW"
+IDEMPOTENCY_IN_FLIGHT = "IN_FLIGHT"
+IDEMPOTENCY_MISMATCH = "MISMATCH"
+IDEMPOTENCY_REPLAY = "REPLAY"
 TOKEN_BYTES = 32
 CLIENT_NAME_RE = re.compile(r"[A-Za-z0-9 ._-]{1,32}")
 KNOWN_PROGRAMS = {
@@ -44,7 +49,7 @@ KNOWN_PROGRAMS = {
 }
 SHELLS = frozenset({"bash", "sh", "zsh", "fish", "dash"})
 UNKNOWN_PROGRAM = "desconocido"
-MANUAL_PROGRAM = "Manual (creada desde la app)"
+MANUAL_PROGRAM = "Manual"  # origin of a session the owner created in the app
 
 PERMISSION_READ = "READ"
 PERMISSION_POST = "POST"
@@ -61,6 +66,10 @@ PERMISSIONS: tuple[str, ...] = (
 )
 # Permission name -> flag of an exposed room in config.yaml (`api_local.salas`).
 PERMISSION_CONFIG_KEYS: dict[str, str] = dict(zip(PERMISSIONS, API_PERMISSION_KEYS))
+# Durations (hours) the owner can pick for a temporary grant; "until the session ends" is
+# a grant with no expiry.
+TEMPORARY_HOURS_OPTIONS: tuple[int, ...] = (1, 4, 8, 24)
+DEFAULT_TEMPORARY_HOURS = 1
 
 
 def utc_now() -> datetime:
@@ -87,6 +96,17 @@ class Grant:
 
     def allows(self, permission: str) -> bool:
         return permission in self.permissions
+
+
+@dataclass(frozen=True, slots=True)
+class TemporaryGrant:
+    """Permissions a session holds on one room for a limited time, on top of the config.
+
+    `expires_at` None means until the session ends."""
+
+    exposure_id: str
+    permissions: frozenset[str]
+    expires_at: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,10 +139,38 @@ class Session:
     expires_at: datetime | None  # None: never expires
     grants: dict[str, Grant]
     options: SessionOptions
+    # Rooms that are not in the config, usable only through temporary grants: exposure
+    # dicts like config.normalize_exposure with every permission flag False.
+    own_exposures: dict[str, dict] = field(default_factory=dict)
+    temporary: list[TemporaryGrant] = field(default_factory=list)
+    # Paused by the owner: the token stays valid but the routes refuse every request
+    # (logging out excepted) until it is resumed.
+    paused: bool = False
 
 
 def _is_expired(session: Session, now: datetime) -> bool:
     return session.expires_at is not None and session.expires_at <= now
+
+
+def _later_end(first: datetime | None, second: datetime | None) -> datetime | None:
+    """The later of two temporary ends; None ("until the session ends") is the latest."""
+    if first is None or second is None:
+        return None
+    return max(first, second)
+
+
+def _merge_temporary(session: Session, grant: TemporaryGrant) -> None:
+    """Store `grant`, merged into the session's temporary grant on the same room if there
+    is one (permissions joined, the later end kept): one room, one temporary grant."""
+    for index, current in enumerate(session.temporary):
+        if current.exposure_id == grant.exposure_id:
+            session.temporary[index] = TemporaryGrant(
+                grant.exposure_id,
+                current.permissions | grant.permissions,
+                _later_end(current.expires_at, grant.expires_at),
+            )
+            return
+    session.temporary.append(grant)
 
 
 class SessionStore:
@@ -206,18 +254,173 @@ class SessionStore:
             return self._drop(session_id)
 
     def renew(self, session_id: str) -> bool:
-        """Restart the clock of a live session: expiry becomes now + its own duration.
-        The token is kept. False (nothing changes) for an unknown, revoked or already
-        expired session, or one that never expires."""
+        """Restart the clock of a live session with its current duration (the owner may
+        have changed it, see set_options): expiry becomes now + duration, or none for
+        "Sin caducidad". The token is kept. False (nothing changes) for an unknown, revoked
+        or already expired session, or one that never expires and keeps no expiry."""
         with self._lock:
             session = self._sessions.get(session_id)
-            if session is None or session.expires_at is None:
+            if session is None:
                 return False
             now = self._clock()
             if _is_expired(session, now):
                 return False
-            session.expires_at = now + timedelta(hours=session.options.ttl_hours)
+            never_expires = session.options.ttl_hours == NO_EXPIRY
+            if never_expires and session.expires_at is None:
+                return False
+            session.expires_at = (
+                None if never_expires else now + timedelta(hours=session.options.ttl_hours)
+            )
             return True
+
+    def add_temporary(self, session_id: str, grant: TemporaryGrant) -> bool:
+        """Add a temporary grant on a config exposure, merged into the one the room already
+        has (see _merge_temporary). False when the session is gone."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return False
+            _merge_temporary(session, grant)
+            return True
+
+    def add_own_temporary(
+        self,
+        session_id: str,
+        own_exposure: dict,
+        permissions: frozenset[str],
+        expires_at: datetime | None,
+    ) -> dict | None:
+        """Add a temporary grant on an unconfigured room through the session's own copy of
+        it: an existing copy of the same room (same server and Rocket.Chat room id) is
+        reused, else `own_exposure` is stored, so two requests racing for the same room
+        never make two copies. Returns the copy the grant went to; None when the session
+        is gone."""
+        room = (own_exposure["servidor_id"], own_exposure["room_id"])
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return None
+            exposure = next(
+                (
+                    e
+                    for e in session.own_exposures.values()
+                    if (e["servidor_id"], e["room_id"]) == room
+                ),
+                own_exposure,
+            )
+            session.own_exposures[exposure["id"]] = exposure
+            _merge_temporary(session, TemporaryGrant(exposure["id"], permissions, expires_at))
+            return exposure
+
+    def add_grant(self, session_id: str, exposure_id: str, permissions: frozenset[str]) -> bool:
+        """Union `permissions` into the session's grant for a room. False when the session
+        is gone."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return False
+            current = session.grants.get(exposure_id)
+            merged = permissions if current is None else current.permissions | permissions
+            session.grants[exposure_id] = Grant(exposure_id, merged)
+            return True
+
+    def set_grant(self, session_id: str, exposure_id: str, permissions: frozenset[str]) -> bool:
+        """Owner edit: the session's grant for a room becomes exactly `permissions`; empty
+        drops the room from the session. False when the session is gone."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return False
+            if permissions:
+                session.grants[exposure_id] = Grant(exposure_id, permissions)
+            else:
+                session.grants.pop(exposure_id, None)
+            return True
+
+    def set_temporary_permissions(
+        self, session_id: str, grant: TemporaryGrant, permissions: frozenset[str]
+    ) -> bool:
+        """Owner edit: `grant` keeps its room and end with exactly `permissions`; empty
+        removes it (see remove_temporary). False when the session or the grant is gone."""
+        if not permissions:
+            return self.remove_temporary(session_id, grant)
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or grant not in session.temporary:
+                return False
+            index = session.temporary.index(grant)
+            session.temporary[index] = TemporaryGrant(
+                grant.exposure_id, permissions, grant.expires_at
+            )
+            return True
+
+    def set_options(self, session_id: str, options: SessionOptions) -> bool:
+        """Owner edit: duration, read limit and prefix of a live session. The current
+        expiry is kept; the next renewal uses the new duration. False when it is gone."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return False
+            session.options = options
+            return True
+
+    def set_paused(self, session_id: str, paused: bool) -> bool:
+        """Owner edit: pause or resume a live session. False when it is gone."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return False
+            session.paused = paused
+            return True
+
+    def remove_temporary(self, session_id: str, grant: TemporaryGrant) -> bool:
+        """Owner edit: drop one temporary grant, and the session's own copy of its room when
+        no other temporary grant uses it. False when the session or the grant is gone."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or grant not in session.temporary:
+                return False
+            session.temporary.remove(grant)
+            still_used = any(g.exposure_id == grant.exposure_id for g in session.temporary)
+            if not still_used:
+                session.own_exposures.pop(grant.exposure_id, None)
+            return True
+
+    def move_temporary(self, session_id: str, from_id: str, to_id: str) -> None:
+        """Re-key the temporary grants of the session's own room `from_id` to the config
+        exposure `to_id` (the room was just added to the config) and drop the own copy, so
+        the room is not listed twice. Nothing happens when the session is gone."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return
+            session.temporary = [
+                TemporaryGrant(to_id, g.permissions, g.expires_at) if g.exposure_id == from_id
+                else g
+                for g in session.temporary
+            ]
+            session.own_exposures.pop(from_id, None)
+
+    def temporary_permissions(self, session_id: str) -> dict[str, frozenset[str]]:
+        """Active temporary permissions per exposure id. Expired grants are dropped, and so
+        are own exposures left without any temporary grant."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return {}
+            now = self._clock()
+            session.temporary = [
+                g for g in session.temporary if g.expires_at is None or g.expires_at > now
+            ]
+            active: dict[str, frozenset[str]] = {}
+            for grant in session.temporary:
+                active[grant.exposure_id] = active.get(grant.exposure_id, frozenset()) | (
+                    grant.permissions
+                )
+            for exposure_id in list(session.own_exposures):
+                if exposure_id not in active:
+                    del session.own_exposures[exposure_id]
+            return active
 
     def revoke_all(self) -> None:
         with self._lock:
@@ -248,17 +451,23 @@ def available_permissions(exposure: dict, capabilities: frozenset[str]) -> froze
     return exposure_permissions(exposure) & capabilities
 
 
-def effective_grant(
-    grant: Grant | None, exposure: dict | None, capabilities: frozenset[str]
-) -> Grant | None:
-    """Intersect a session grant with the current config exposure and the Rocket.Chat
-    user's capabilities on that room; None when nothing is left."""
-    if grant is None or exposure is None:
-        return None
-    permissions = grant.permissions & available_permissions(exposure, capabilities)
-    if not permissions:
-        return None
-    return Grant(grant.room_id, permissions)
+def session_exposure(session: Session, exposures: list[dict], exposure_id: str) -> dict | None:
+    """The exposure with this id: from the config list, else the session's own rooms."""
+    for exposure in exposures:
+        if exposure.get("id") == exposure_id:
+            return exposure
+    return session.own_exposures.get(exposure_id)
+
+
+def effective_permissions(
+    grant: Grant | None,
+    exposure: dict,
+    temporary: frozenset[str],
+    capabilities: frozenset[str],
+) -> frozenset[str]:
+    """((session grant ∩ config flags) ∪ temporary) ∩ what the Rocket.Chat user can do."""
+    granted = frozenset() if grant is None else grant.permissions & exposure_permissions(exposure)
+    return (granted | temporary) & capabilities
 
 
 class LoginGuard:
@@ -316,9 +525,19 @@ class PostRateLimiter:
         self._posts: dict[str, deque[datetime]] = {}
 
     def check(self, session_id: str) -> int | None:
-        """None if the post is allowed (and counted), else seconds to wait."""
+        """None if the post is allowed (and counted), else seconds to wait.
+
+        Sessions with no post inside the window are forgotten here, so ended sessions
+        do not pile up."""
         now = self._clock()
         with self._lock:
+            idle = [
+                sid
+                for sid, times in self._posts.items()
+                if sid != session_id and (not times or now - times[-1] >= self._window)
+            ]
+            for sid in idle:
+                del self._posts[sid]
             posts = self._posts.setdefault(session_id, deque())
             while posts and now - posts[0] >= self._window:
                 posts.popleft()
@@ -328,6 +547,69 @@ class PostRateLimiter:
             posts.append(now)
             return None
 
+    def tracked_sessions(self) -> int:
+        """How many sessions the limiter currently remembers."""
+        with self._lock:
+            return len(self._posts)
+
+
+@dataclass(slots=True)
+class _IdempotentCall:
+    fingerprint: str
+    result: object | None = None  # None while the first call is still running
+    finished_at: datetime | None = None
+
+
+class IdempotencyStore:
+    """Remembers the result of each `Idempotency-Key` per session for IDEMPOTENCY_TTL_S
+    (counted from when the call finished), so a client that retries does not repeat the
+    action. Memory only: the keys die with the app."""
+
+    def __init__(
+        self, clock: Callable[[], datetime] = utc_now, ttl_s: int = IDEMPOTENCY_TTL_S
+    ) -> None:
+        self._clock = clock
+        self._ttl = timedelta(seconds=ttl_s)
+        self._lock = threading.Lock()
+        self._calls: dict[tuple[str, str], _IdempotentCall] = {}
+
+    def begin(self, session_id: str, key: str, fingerprint: str) -> tuple[str, object | None]:
+        """(IDEMPOTENCY_NEW, None): go ahead, then call `finish` or `abandon`.
+        (IDEMPOTENCY_REPLAY, result): already done, answer `result` again.
+        IDEMPOTENCY_IN_FLIGHT: the first call is still running. IDEMPOTENCY_MISMATCH: the
+        key was used with another request."""
+        now = self._clock()
+        with self._lock:
+            expired = [
+                k
+                for k, call in self._calls.items()
+                if call.finished_at is not None and now - call.finished_at >= self._ttl
+            ]
+            for k in expired:
+                del self._calls[k]
+            call = self._calls.get((session_id, key))
+            if call is None:
+                self._calls[(session_id, key)] = _IdempotentCall(fingerprint)
+                return IDEMPOTENCY_NEW, None
+            if not hmac.compare_digest(call.fingerprint, fingerprint):
+                return IDEMPOTENCY_MISMATCH, None
+            if call.finished_at is None:
+                return IDEMPOTENCY_IN_FLIGHT, None
+            return IDEMPOTENCY_REPLAY, call.result
+
+    def finish(self, session_id: str, key: str, result: object) -> None:
+        """Store the result of a call started with `begin`."""
+        with self._lock:
+            call = self._calls.get((session_id, key))
+            if call is not None:
+                call.result = result
+                call.finished_at = self._clock()
+
+    def abandon(self, session_id: str, key: str) -> None:
+        """Forget a call that failed, so a retry with the same key runs again."""
+        with self._lock:
+            self._calls.pop((session_id, key), None)
+
 
 def sanitize_client_name(name: object) -> str | None:
     if not isinstance(name, str):
@@ -336,11 +618,17 @@ def sanitize_client_name(name: object) -> str | None:
     return trimmed if CLIENT_NAME_RE.fullmatch(trimmed) else None
 
 
+PREFIX_SEPARATOR = " "
+
+
 def render_prefix(template_text: str | None, client_name: str) -> str:
-    """Fill the `{cliente}` placeholder; any other brace stays literal. None means no prefix."""
-    if template_text is None:
+    """Fill the `{cliente}` placeholder (any other brace stays literal) and add one space
+    after it, so the text never sticks to the prefix. None or a blank text means no prefix.
+    Trailing spaces in the template are dropped, so a template saved with one does not give
+    a double space."""
+    if template_text is None or not template_text.strip():
         return ""
-    return template_text.replace("{cliente}", client_name)
+    return template_text.rstrip().replace("{cliente}", client_name) + PREFIX_SEPARATOR
 
 
 def _chain_item_names(item: str) -> list[str]:

@@ -28,16 +28,11 @@ from mk96_app_debian_rocket_tool.local_api_routes import (
     SessionRequestOptions,
 )
 from mk96_app_debian_rocket_tool.local_api_sessions import (
-    PERMISSION_CLEAN,
-    PERMISSION_DELETE,
-    PERMISSION_EDIT,
-    PERMISSION_POST,
-    PERMISSION_READ,
     Grant,
     SessionOptions,
     available_permissions,
-    exposure_permissions,
 )
+from mk96_app_debian_rocket_tool.rooms_table import RoomsTable
 
 logger = logging.getLogger(__name__)
 
@@ -52,34 +47,8 @@ NO_PREFIX_LABEL = "Sin prefijo"
 NO_PREFIX_TEXT = "—"
 NO_PREFIX_ID = ""  # combo id of "Sin prefijo"; template ids are never empty
 REQUESTED_MARK = "(solicitado)"
+NO_ROOMS_NOTICE = "La sesión no tendrá salas; podrá pedirlas."
 TEMPLATE_MAX_CHARS = 40  # the template combo ellipsizes past this, so it never widens the dialog
-# Permission columns of the rooms grids (name, header abbreviation, full name shown as the
-# header tooltip). Short headers keep the columns narrow. A permission without a column is
-# never ticked from a grid.
-GRID_PERMISSIONS = (
-    (PERMISSION_READ, "R", "Leer"),
-    (PERMISSION_POST, "W", "Publicar"),
-    (PERMISSION_EDIT, "Ed", "Editar"),
-    (PERMISSION_DELETE, "Rm", "Borrar"),
-    (PERMISSION_CLEAN, "Cls", "Limpiar"),
-)
-PERMISSION_FULL_NAMES = {permission: full_name for permission, _abbr, full_name in GRID_PERMISSIONS}
-MISSING_CAPABILITY_TOOLTIP = "Tu usuario de Rocket.Chat no tiene este permiso"
-
-
-def check_state(
-    permission: str, ticked: bool, editable: bool, capabilities: frozenset[str]
-) -> tuple[bool, bool, str]:
-    """(active, sensitive, tooltip) of one rooms-grid checkbox. The tooltip is the
-    permission's full name (the column header is only an abbreviation). A permission the
-    Rocket.Chat user lacks is always unticked and insensitive, and its tooltip adds
-    MISSING_CAPABILITY_TOOLTIP, whatever is ticked or stored in the config."""
-    full_name = PERMISSION_FULL_NAMES[permission]
-    if permission not in capabilities:
-        return False, False, f"{full_name}: {MISSING_CAPABILITY_TOOLTIP}"
-    return ticked, editable, full_name
-
-
 def grants_from_selection(
     exposures: list[dict],
     selection: dict[str, frozenset[str]],
@@ -163,94 +132,16 @@ def options_from_selection(
     )
 
 
-def build_rooms_section(
-    box: Gtk.Box,
-    exposures: list[dict],
-    checks: dict[str, frozenset[str]],
-    capabilities_for: CapabilitiesFn,
-    title_markup: str = "<b>Salas</b>",
-) -> dict[str, dict[str, Gtk.CheckButton]]:
-    """Pack the rooms table into `box`: a fixed header (outside the scrolled area so it
-    stays visible) and one row per exposure with a checkbox per GRID_PERMISSIONS column,
-    starting at `checks` ({exposure id: permissions}); permissions the config forbids
-    or the Rocket.Chat user lacks are insensitive (see apply_capabilities). Returns
-    {exposure id: {permission: check}}, see selection_from_checks."""
-    # One size group per column keeps the header titles aligned with the checkboxes below.
-    columns = [Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL) for _ in GRID_PERMISSIONS]
-    header = Gtk.Grid(column_spacing=12)
-    header_name = _markup_label(title_markup)
-    header_name.set_hexpand(True)
-    header.attach(header_name, 0, 0, 1, 1)
-    for index, ((_permission, abbreviation, full_name), column) in enumerate(
-        zip(GRID_PERMISSIONS, columns)
-    ):
-        column_title = _markup_label(f"<b>{abbreviation}</b>")
-        column_title.set_xalign(0.5)
-        column_title.set_tooltip_text(full_name)
-        header.attach(column_title, index + 1, 0, 1, 1)
-        column.add_widget(column_title)
-    box.pack_start(header, False, False, 0)
-
-    result: dict[str, dict[str, Gtk.CheckButton]] = {}
-    grid = Gtk.Grid(column_spacing=12, row_spacing=4)
-    for row, exposure in enumerate(exposures):
-        name = Gtk.Label(label=exposure["nombre"], xalign=0)
-        name.set_hexpand(True)
-        grid.attach(name, 0, row, 1, 1)
-        row_checks: dict[str, Gtk.CheckButton] = {}
-        for index, ((permission, _abbreviation, _full_name), column) in enumerate(
-            zip(GRID_PERMISSIONS, columns)
-        ):
-            check = Gtk.CheckButton()
-            check.set_halign(Gtk.Align.CENTER)
-            check.set_active(permission in checks[exposure["id"]])
-            grid.attach(check, index + 1, row, 1, 1)
-            column.add_widget(check)
-            row_checks[permission] = check
-        result[exposure["id"]] = row_checks
-    scroll = Gtk.ScrolledWindow()
-    scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-    scroll.set_propagate_natural_height(True)
-    scroll.set_max_content_height(220)
-    scroll.add(grid)
-    box.pack_start(scroll, False, False, 0)
-    apply_capabilities(result, exposures, capabilities_for)
-    return result
+def no_rooms_notice_visible(selection: dict[str, frozenset[str]]) -> bool:
+    """True when nothing is ticked, so approving would start a session with no rooms."""
+    return not any(selection.values())
 
 
-def apply_capabilities(
-    checks: dict[str, dict[str, Gtk.CheckButton]],
-    exposures: list[dict],
-    capabilities_for: CapabilitiesFn,
-) -> None:
-    """Main thread: update the checkboxes of build_rooms_section to the current
-    capabilities (on build and whenever a new snapshot arrives). A lost permission is
-    unticked; one that comes back is enabled but left unticked."""
-    for exposure in exposures:
-        allowed = exposure_permissions(exposure)
-        capabilities = capabilities_for(exposure)
-        for permission, check in checks[exposure["id"]].items():
-            active, sensitive, tooltip = check_state(
-                permission, check.get_active(), permission in allowed, capabilities
-            )
-            check.set_active(active)
-            check.set_sensitive(sensitive)
-            check.set_tooltip_text(tooltip)
-
-
-def selection_from_checks(
-    checks: dict[str, dict[str, Gtk.CheckButton]],
-) -> dict[str, frozenset[str]]:
-    """{exposure id: ticked permissions} from the checkboxes of build_rooms_section."""
-    return {
-        exposure_id: frozenset(p for p, check in row.items() if check.get_active())
-        for exposure_id, row in checks.items()
-    }
-
-
-def prefix_choices(templates: list[dict]) -> list[tuple[str, str]]:
+def prefix_choices(templates: list[dict], with_text: bool = True) -> list[tuple[str, str]]:
     """(combo id, text) of the prefix combo: "Sin prefijo" first, then one per template
-    as "name — text"."""
+    as "name — text" (just "name" without `with_text`, where an example shows the text)."""
+    if not with_text:
+        return [(NO_PREFIX_ID, NO_PREFIX_LABEL)] + [(t["id"], t["nombre"]) for t in templates]
     choices = [(NO_PREFIX_ID, f"{NO_PREFIX_LABEL} — {NO_PREFIX_TEXT}")]
     choices += [(t["id"], f'{t["nombre"]} — {t["texto"]}') for t in templates]
     return choices
@@ -261,12 +152,14 @@ def prefix_combo_template_id(combo: Gtk.ComboBoxText) -> str | None:
     return combo.get_active_id() or None
 
 
-def build_prefix_combo(templates: list[dict], template_id: str | None) -> Gtk.ComboBoxText:
+def build_prefix_combo(
+    templates: list[dict], template_id: str | None, with_text: bool = True
+) -> Gtk.ComboBoxText:
     """Combo with "Sin prefijo" and one entry per template (prefix_choices), set to
     `template_id` (or "Sin prefijo" when unknown). Long texts are ellipsized and the full
     text goes in the tooltip, so the dialog never widens."""
     combo = Gtk.ComboBoxText()
-    for choice_id, text in prefix_choices(templates):
+    for choice_id, text in prefix_choices(templates, with_text):
         combo.append(choice_id, text)
     for cell in combo.get_cells():
         cell.set_property("ellipsize", Pango.EllipsizeMode.END)
@@ -305,13 +198,6 @@ def selected_options(
     )
 
 
-def _markup_label(markup: str) -> Gtk.Label:
-    label = Gtk.Label(xalign=0)
-    label.set_markup(markup)
-    label.set_line_wrap(True)
-    return label
-
-
 class ApprovalDialog(Gtk.Dialog):
     def __init__(
         self,
@@ -330,7 +216,7 @@ class ApprovalDialog(Gtk.Dialog):
         current list (never cached by id across config reloads); the combos start at the
         options the client requested (`request.requested`, marked "(solicitado)") or else
         at the owner's defaults."""
-        super().__init__(title="Solicitud de acceso a la API local", modal=False)
+        super().__init__(title="Solicitud de acceso", modal=False)
         self._exposures = request.exposures
         self._templates = list(templates)
         self._on_done = on_done
@@ -377,9 +263,16 @@ class ApprovalDialog(Gtk.Dialog):
         rooms_title = "<b>Salas</b>"
         if marked["permissions"]:
             rooms_title += f" <small>{REQUESTED_MARK}</small>"
-        self._checks = build_rooms_section(
-            box, self._exposures, initial["checks"], capabilities_for, rooms_title
+        # Every room starts included, with what the client asked for (or all it can get).
+        self._rooms = RoomsTable(
+            self._exposures, initial["checks"], capabilities_for, True, title_markup=rooms_title
         )
+        box.pack_start(self._rooms.widget, True, True, 0)
+
+        self._no_rooms_label = Gtk.Label(label=NO_ROOMS_NOTICE, xalign=0)
+        self._no_rooms_label.set_line_wrap(True)
+        box.pack_start(self._no_rooms_label, False, False, 0)
+        self._rooms.connect_changed(self._update_no_rooms_notice)
 
         options = Gtk.Grid(column_spacing=12, row_spacing=4)
         self._prefix_combo = build_prefix_combo(self._templates, initial["template_id"])
@@ -405,6 +298,7 @@ class ApprovalDialog(Gtk.Dialog):
         self.connect("response", self._on_response)
         self._timer_id = GLib.timeout_add_seconds(1, self._on_tick)
         self.show_all()
+        self._update_no_rooms_notice()
         deny_button.grab_focus()
         self.present()
 
@@ -423,7 +317,10 @@ class ApprovalDialog(Gtk.Dialog):
 
     def refresh_capabilities(self) -> None:
         """Main thread: a new capabilities snapshot arrived."""
-        apply_capabilities(self._checks, self._exposures, self._capabilities_for)
+        self._rooms.refresh_capabilities()
+
+    def _update_no_rooms_notice(self) -> None:
+        self._no_rooms_label.set_visible(no_rooms_notice_visible(self._rooms.selection()))
 
     def _selected_options(self) -> SessionOptions:
         return selected_options(
@@ -453,7 +350,7 @@ class ApprovalDialog(Gtk.Dialog):
 
     def _on_response(self, _dialog, response_id: int) -> None:
         if response_id == Gtk.ResponseType.OK:
-            selection = selection_from_checks(self._checks)
+            selection = self._rooms.selection()
             self._finish(
                 DECISION_ALLOWED,
                 grants_from_selection(self._exposures, selection, self._capabilities_for),
